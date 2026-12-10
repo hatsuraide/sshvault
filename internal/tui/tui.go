@@ -190,7 +190,15 @@ func hostForm(m *model, e *vault.Entry) *form {
 		choiceField("cred", "Credential", "←/→ picks the key or password used for this host (manage them on the Credentials tab).", pick(creds), orNone(cred)),
 		textField("folder", "Folder / environment", "Groups hosts; also the Termix folder.", folder),
 		textField("patterns", "Extra Host patterns", "Space separated, e.g. *.lan 10.3.0.*", pats),
-		choiceField("jump", "Jump host", "←/→ picks another host to ProxyJump through.", pick(hosts), orNone(jump)))
+		choiceField("jump", "Jump host", "←/→ picks another host to ProxyJump through.", pick(hosts), orNone(jump)),
+		secretField("sudo", "Sudo password", "Used for sudo on this server; synced to the Termix host, never offered to ssh."+sudoKeep(e)))
+}
+
+func sudoKeep(e *vault.Entry) string {
+	if e != nil && e.SudoPassword != "" {
+		return " Leave empty to keep the current one."
+	}
+	return ""
 }
 
 func orNone(s string) string {
@@ -219,8 +227,7 @@ func credForm(e *vault.Entry) *form {
 		textField("folder", "Folder", "", folder),
 		textField("keyfile", "Private key", keyHelp, "").long().onlyFor("key"),
 		secretField("passphrase", "Key passphrase", "Only if the key is encrypted."+keep).onlyFor("key"),
-		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"),
-		secretField("sudo", "Sudo password", "Used for sudo on the server (synced to Termix, never offered to ssh)."+keep))
+		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"))
 	f := newForm(title, "", fs...)
 	if e != nil {
 		f.fixedType = string(e.CredType)
@@ -446,6 +453,9 @@ func (m model) submitHost() (tea.Model, tea.Cmd) {
 	}
 	e.Name, e.Hostname, e.Port, e.User, e.Folder = name, hostname, port, user, f.get("folder")
 	e.Patterns = pats
+	if sp := f.getRaw("sudo"); sp != "" {
+		e.SudoPassword = sp
+	}
 	doc.Put(e)
 	return m.saved("host saved")
 }
@@ -491,9 +501,6 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 		} else if e.PrivateKey == "" && e.PublicKey == "" {
 			return m.fail(fmt.Errorf("paste a private key or give the path of a key file"))
 		}
-	}
-	if sp := f.getRaw("sudo"); sp != "" {
-		e.SudoPassword = sp
 	}
 	doc.Put(e)
 	return m.saved("credential saved")
@@ -927,6 +934,13 @@ func (m model) card(e *vault.Entry) string {
 			add("jump via", j.Name)
 		}
 		add("patterns", strings.Join(e.Patterns, " "))
+		if e.SudoPassword != "" {
+			if m.reveal {
+				add("sudo password", trunc(e.SudoPassword, max(20, m.w-22)))
+			} else {
+				add("sudo password", "•••••• (v to reveal)")
+			}
+		}
 		add("termix id", strconv.Itoa(e.TermixID))
 	} else {
 		add("type", string(e.CredType))
@@ -946,7 +960,6 @@ func (m model) card(e *vault.Entry) string {
 			add("password", secret(e.Password))
 		}
 		add("passphrase", secret(e.Passphrase))
-		add("sudo password", secret(e.SudoPassword))
 		if e.PrivateKey != "" {
 			if !m.reveal {
 				add("private key", secret(e.PrivateKey))

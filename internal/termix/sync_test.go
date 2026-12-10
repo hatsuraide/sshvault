@@ -308,7 +308,7 @@ func TestInvalidRemotePublicKeyIsIgnored(t *testing.T) {
 	}
 }
 
-func sudoSetup(t *testing.T) (*vault.Document, *fake, *vault.Entry, *vault.Entry) {
+func sudoSetup(t *testing.T) (*vault.Document, *fake, *vault.Entry) {
 	t.Helper()
 	d := vault.NewDocument()
 	f := newFake()
@@ -317,13 +317,13 @@ func sudoSetup(t *testing.T) (*vault.Document, *fake, *vault.Entry, *vault.Entry
 	d.Put(c)
 	d.Put(h)
 	run(t, d, f, Options{})
-	return d, f, c, h
+	return d, f, h
 }
 
 func TestSudoPasswordPushesToHostsAndSettles(t *testing.T) {
-	d, f, c, h := sudoSetup(t)
-	c.SudoPassword = "s3cret"
-	d.Put(c)
+	d, f, h := sudoSetup(t)
+	h.SudoPassword = "s3cret"
+	d.Put(h)
 	r := run(t, d, f, Options{DryRun: true})
 	if strings.Contains(fmt.Sprint(r.Actions), "s3cret") || f.hosts[h.TermixID]["sudoPassword"] != nil {
 		t.Fatal("dry run must not push or print the password")
@@ -340,21 +340,21 @@ func TestSudoPasswordPushesToHostsAndSettles(t *testing.T) {
 }
 
 func TestSudoPasswordPullsFromTermixAndFollowsChanges(t *testing.T) {
-	d, f, c, h := sudoSetup(t)
+	d, f, h := sudoSetup(t)
 	rh := f.hosts[h.TermixID]
 	rh["hasSudoPassword"] = true
 	f.secrets[h.TermixID] = map[string]string{"sudoPassword": "from-termix"}
 	run(t, d, f, Options{})
-	if c.SudoPassword != "from-termix" {
-		t.Fatalf("not pulled: %q", c.SudoPassword)
+	if h.SudoPassword != "from-termix" {
+		t.Fatalf("not pulled: %q", h.SudoPassword)
 	}
 	f.secrets[h.TermixID]["sudoPassword"] = "rotated" // changed on Termix later
 	run(t, d, f, Options{})
-	if c.SudoPassword != "rotated" {
-		t.Fatalf("remote change not pulled: %q", c.SudoPassword)
+	if h.SudoPassword != "rotated" {
+		t.Fatalf("remote change not pulled: %q", h.SudoPassword)
 	}
-	c.SudoPassword = "" // clearing locally must not wipe Termix
-	d.Put(c)
+	h.SudoPassword = "" // clearing locally must not wipe Termix
+	d.Put(h)
 	run(t, d, f, Options{})
 	if f.secrets[h.TermixID]["sudoPassword"] != "rotated" || rh["sudoPassword"] != nil {
 		t.Fatal("an empty local value must never clear the remote one")

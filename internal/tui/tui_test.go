@@ -423,25 +423,33 @@ func TestFilterAndNavigation(t *testing.T) {
 	}
 }
 
-func TestSudoPasswordFieldAndCardHidePasswordForKeys(t *testing.T) {
+func TestSudoPasswordBelongsToTheHost(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x", Password: "legacy-login", SudoPassword: "sudo-secret"})
+	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x", Password: "legacy-login"})
+	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c"})
 	m.tab = tabCreds
 	m = send(m, typ("e"))
-	if v := m.form.view(); strings.Contains(v, "Password ") && !strings.Contains(v, "Sudo password") || !strings.Contains(v, "Sudo password") {
-		t.Fatalf("edit form:\n%s", v)
+	if v := m.form.view(); strings.Contains(v, "Sudo") || strings.Contains(v, "\nPassword") {
+		t.Fatalf("a key credential offers neither sudo nor login password:\n%s", v)
 	}
-	if v := m.form.view(); strings.Contains(v, "\nPassword") {
-		t.Fatalf("key credentials must not offer a login password:\n%s", v)
+	m = send(m, key(tea.KeyEsc), typ("2"), typ("e"))
+	if !strings.Contains(m.form.view(), "Sudo password") {
+		t.Fatalf("host form lacks the sudo password:\n%s", m.form.view())
 	}
 	m = setField(m, "sudo", "new-sudo")
 	m = send(m, key(tea.KeyCtrlS))
-	if got := m.st.Doc.Get("c").SudoPassword; m.err != "" || got != "new-sudo" {
+	if got := m.st.Doc.Get("h").SudoPassword; m.err != "" || got != "new-sudo" {
 		t.Fatalf("sudo not saved: %q %q", got, m.err)
 	}
+	m = send(m, typ("e"), key(tea.KeyCtrlS)) // saving again without typing keeps it
+	if m.st.Doc.Get("h").SudoPassword != "new-sudo" {
+		t.Fatal("empty field must keep the current sudo password")
+	}
+	if strings.Contains(m.View(), "new-sudo") {
+		t.Fatal("sudo password shown without reveal")
+	}
 	m = send(m, typ("v"))
-	v := m.View()
-	if !strings.Contains(v, "new-sudo") || strings.Contains(v, "legacy-login") {
-		t.Fatalf("card must show the sudo password and not a login password for keys:\n%s", v)
+	if !strings.Contains(m.View(), "new-sudo") {
+		t.Fatal("v should reveal the sudo password")
 	}
 }

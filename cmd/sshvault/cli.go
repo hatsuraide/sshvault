@@ -258,15 +258,15 @@ func dispatch(cmd string, args []string) error {
 	case "sudo-password":
 		f := parseFlags(args, "clear")
 		if len(f.pos) != 1 {
-			return fmt.Errorf("usage: sudo-password <credential> [--clear]   (password read from prompt or stdin)")
+			return fmt.Errorf("usage: sudo-password <host> [--clear]   (password read from prompt or stdin)")
 		}
 		s, cfg, err := openVault()
 		if err != nil {
 			return err
 		}
-		e := s.Doc.FindKind(vault.KindCredential, f.pos[0])
+		e := s.Doc.FindKind(vault.KindHost, f.pos[0])
 		if e == nil {
-			return fmt.Errorf("no credential %q", f.pos[0])
+			return fmt.Errorf("no host %q", f.pos[0])
 		}
 		if f.on["clear"] {
 			e.SudoPassword, e.SudoBase = "", ""

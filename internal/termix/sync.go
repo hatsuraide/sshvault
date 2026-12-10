@@ -858,9 +858,9 @@ func (s *syncer) jumpCycle(e, j *vault.Entry) bool {
 	return false
 }
 
-// sudo syncs a credential's sudo password with the sudoPassword of the Termix
-// hosts that use it. The value is only read from Termix for linked hosts, and
-// an empty local value never clears a remote one.
+// sudo syncs each linked host's sudo password with the Termix host's
+// sudoPassword. The value is only read from Termix for linked hosts, and an
+// empty local value never clears a remote one.
 func (s *syncer) sudo(rhosts []Obj) {
 	byID := map[int]Obj{}
 	for _, h := range rhosts {
@@ -873,9 +873,9 @@ func (s *syncer) sudo(rhosts []Obj) {
 		return snap(v)
 	}
 	for _, h := range s.doc.Live(vault.KindHost) {
-		rid, rh := s.hostRID[h.ID], byID[s.hostRID[h.ID]]
-		c := s.doc.Get(h.CredentialID)
-		if rh == nil || c == nil || c.Deleted {
+		rid := s.hostRID[h.ID]
+		rh := byID[rid]
+		if rh == nil {
 			continue
 		}
 		rv := ""
@@ -886,18 +886,19 @@ func (s *syncer) sudo(rhosts []Obj) {
 			}
 			rv = v
 		}
-		l, r := hash(c.SudoPassword), hash(rv)
+		l, r := hash(h.SudoPassword), hash(rv)
 		if l == r {
-			if c.SudoBase != l {
-				s.local(func() { c.SudoBase = l })
+			if h.SudoBase != l {
+				ent := h
+				s.local(func() { ent.SudoBase = l })
 			}
 			continue
 		}
 		var dir, why string
-		switch lc, rc := l != c.SudoBase, r != c.SudoBase; {
-		case c.SudoBase == "" && c.SudoPassword != "" && rv == "":
+		switch lc, rc := l != h.SudoBase, r != h.SudoBase; {
+		case h.SudoBase == "" && h.SudoPassword != "" && rv == "":
 			dir, why = "push", "sudo password only in the vault"
-		case c.SudoBase == "":
+		case h.SudoBase == "":
 			dir, why = "pull", "sudo password found on Termix"
 		case lc && !rc:
 			dir, why = "push", "changed in the vault"
@@ -906,22 +907,21 @@ func (s *syncer) sudo(rhosts []Obj) {
 		default:
 			dir, why = "push", "changed on both sides: vault wins"
 		}
-		cred, host := c, h
-		name := host.Name + " (" + cred.Name + ")"
+		ent := h
 		switch {
-		case dir == "push" && s.push && cred.SudoPassword != "":
-			s.act("sudo password", "update remote", name, why, func() error {
-				rh["sudoPassword"] = cred.SudoPassword
+		case dir == "push" && s.push && ent.SudoPassword != "":
+			s.act("sudo password", "update remote", ent.Name, why, func() error {
+				rh["sudoPassword"] = ent.SudoPassword
 				if err := s.r.UpdateHost(rid, rh); err != nil {
 					return err
 				}
-				cred.SudoBase = l
+				ent.SudoBase = l
 				s.res.Changed = true
 				return nil
 			})
 		case dir == "pull" && s.pull && rv != "":
-			s.act("sudo password", "update local", name, why, nil)
-			s.local(func() { cred.SudoPassword, cred.SudoBase = rv, r })
+			s.act("sudo password", "update local", ent.Name, why, nil)
+			s.local(func() { ent.SudoPassword, ent.SudoBase = rv, r })
 		}
 	}
 }
