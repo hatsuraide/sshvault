@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -9,7 +10,9 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/hatsuraide/sshvault/internal/agent"
 	"github.com/hatsuraide/sshvault/internal/settings"
+	"github.com/hatsuraide/sshvault/internal/termix"
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
@@ -390,4 +393,34 @@ func TestCredentialTypeChange(t *testing.T) {
 	if n := len(m.st.Doc.Live(vault.KindCredential)); n != 1 {
 		t.Fatalf("type change must not create a second credential (%d)", n)
 	}
+}
+
+// Long errors are wrapped, never cut: the whole text is on screen and no line
+// is wider than the terminal.
+func TestLongErrorsWrap(t *testing.T) {
+	m, _ := unlocked(t)
+	m.w = 90
+	long := `update remote credential "AETI" (changed in the vault): termix: HTTP 403: This API key may not use this route (read-only API key: use a full-scope key, or set the sync direction to pull)`
+	m.status = &agent.CtlResp{Keys: 1, SyncErr: long}
+	m.err = long
+	check := func(view string) {
+		t.Helper()
+		var joined []string
+		for _, ln := range strings.Split(stripANSI(view), "\n") {
+			if w := len([]rune(ln)); w > m.w {
+				t.Fatalf("line wider than %d (%d): %q", m.w, w, ln)
+			}
+			joined = append(joined, strings.Trim(ln, " │"))
+		}
+		flat := strings.Join(strings.Fields(strings.Join(joined, " ")), " ")
+		if strings.Count(flat, "set the sync direction to pull") < 1 {
+			t.Fatalf("error cut off:\n%s", stripANSI(view))
+		}
+	}
+	check(m.View())
+	m.tab = tabSync
+	m.err = ""
+	m.cfg.Termix.Enabled = true
+	m.syncRes = &termix.Result{Actions: []termix.Action{{Kind: "credential", Verb: "update remote", Name: "AETI"}}, Errors: []error{errors.New(long)}}
+	check(m.View())
 }

@@ -69,7 +69,7 @@ func (c *Client) do(method, path string, body, out any) error {
 			}
 		}
 		if resp.StatusCode == http.StatusForbidden && c.token != "" {
-			msg += " (a read-only API key can only pull: use a full-scope key, or set direction to pull)"
+			msg += " (read-only API key: use a full-scope key, or set the sync direction to pull)"
 		}
 		return &apiError{resp.StatusCode, msg}
 	}

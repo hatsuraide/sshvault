@@ -80,7 +80,7 @@ func daemonSync(cfg settings.Settings, st *vault.Store) (string, *vault.Store, e
 		return "", nil, err
 	}
 	if len(res.Errors) > 0 {
-		return "", next, fmt.Errorf("%d operations failed, first: %v", len(res.Errors), res.Errors[0])
+		return "", next, res.Failed()
 	}
 	if len(res.Actions) == 0 {
 		return "", next, nil
