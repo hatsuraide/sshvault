@@ -280,6 +280,7 @@ func termixForm(cfg settings.Settings) *form {
 		textField("tUser", "Username", "", t.Username),
 		secretField("tSecret", "Password / API key", "Empty = keep"),
 		choiceField("tDir", "Sync direction", "push: vault → Termix · pull: Termix → vault", []string{"two-way", "push", "pull"}, t.Direction),
+		choiceField("tDel", "Sync deletions", "Deleting on one side deletes on the other", []string{"no", "yes"}, yesNo(t.SyncDeletions)),
 		textField("tInterval", "Sync interval (s)", "Minimum 10", strconv.Itoa(t.IntervalSeconds)))
 }
 
@@ -621,7 +622,7 @@ func (m model) submitTermix() (tea.Model, tea.Cmd) {
 	}
 	c := m.cfg
 	c.Termix = settings.Termix{Enabled: f.get("tEnabled") == "yes", URL: strings.TrimRight(f.get("tURL"), "/"),
-		Username: f.get("tUser"), Direction: f.get("tDir"), IntervalSeconds: iv}
+		Username: f.get("tUser"), Direction: f.get("tDir"), IntervalSeconds: iv, SyncDeletions: f.get("tDel") == "yes"}
 	if c.Termix.Enabled && (c.Termix.URL == "" || c.Termix.Username == "") {
 		return m.fail(fmt.Errorf("Termix sync needs a URL and a username"))
 	}
@@ -779,7 +780,7 @@ func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			dry := k == "d"
 			st, cfg := m.st, m.cfg
 			return m, func() tea.Msg {
-				res, next, err := app.RunSync(st, cfg, dry, false, "", nil)
+				res, next, err := app.RunSync(st, cfg, termix.Options{DryRun: dry, Prune: cfg.Termix.SyncDeletions}, nil)
 				return syncDoneMsg{res, next, err, dry}
 			}
 		}
@@ -1197,6 +1198,11 @@ func (m model) viewSync() string {
 		add("server", t.URL)
 		add("user", t.Username)
 		add("mode", fmt.Sprintf("%s, every %ds", t.Direction, t.IntervalSeconds))
+		if t.SyncDeletions {
+			add("deletions", "synced")
+		} else {
+			add("deletions", "kept on the other side")
+		}
 	} else {
 		add("server", cDim.Render("off"))
 		if t.URL != "" {

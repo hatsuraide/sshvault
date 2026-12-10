@@ -20,6 +20,7 @@ type Termix struct {
 	Username        string `json:"username"`
 	Direction       string `json:"direction"` // two-way | push | pull
 	IntervalSeconds int    `json:"intervalSeconds"`
+	SyncDeletions   bool   `json:"syncDeletions"` // deleting on one side deletes on the other (like sync --prune)
 }
 
 type Settings struct {

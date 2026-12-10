@@ -113,9 +113,10 @@ var commands = []cmdHelp{
 		example: []string{"sshvault termix setup --url https://termix.example.com --user me"}},
 	{name: "sync", group: "Termix", summary: "Sync with Termix now",
 		usage: []string{"sync [options]"},
+		about: "Deletions are only synced when syncDeletions is on (Termix form in the TUI) or with --prune.",
 		opts: [][2]string{
 			{"--dry-run", "show what would change"},
-			{"--prune", "also delete what was deleted on the other side"},
+			{"--prune", "sync deletions this time, even many at once"},
 			{"--direction D", "two-way, push or pull for this run"},
 		}},
 

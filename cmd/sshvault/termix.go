@@ -104,7 +104,8 @@ func runSync(args []string) error {
 		}
 		return code, nil
 	}
-	res, _, err := app.RunSync(s, cfg, f.on["dry-run"], f.on["prune"], dir, totp)
+	o := termix.Options{DryRun: f.on["dry-run"], Prune: f.on["prune"] || cfg.Termix.SyncDeletions, Force: f.on["prune"], Direction: dir}
+	res, _, err := app.RunSync(s, cfg, o, totp)
 	if res != nil {
 		for _, a := range res.Actions {
 			fmt.Println(" ", a)

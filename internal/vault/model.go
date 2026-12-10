@@ -34,7 +34,10 @@ type Entry struct {
 	Tags     []string `json:"tags,omitempty"`
 	Notes    string   `json:"notes,omitempty"`
 	TermixID int      `json:"termixId,omitempty"`
-	NoSync   bool     `json:"noSync,omitempty"` // never push to Termix (e.g. inline host auth)
+	// TermixAccount is the Termix account (URL|user) TermixID belongs to: an
+	// id is only meaningful on the server and account it came from.
+	TermixAccount string `json:"termixAccount,omitempty"`
+	NoSync        bool   `json:"noSync,omitempty"` // never push to Termix (e.g. inline host auth)
 
 	// SyncBase is a hash of the synced fields as they were when the vault and
 	// Termix last agreed. Comparing each side's current content with it tells
@@ -132,7 +135,7 @@ func (d *Document) Delete(id string) bool {
 		return false
 	}
 	now := time.Now().UTC()
-	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, Deleted: true, UpdatedAt: now}
+	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, TermixAccount: e.TermixAccount, Deleted: true, UpdatedAt: now}
 	for _, o := range d.Entries {
 		if o.Deleted {
 			continue
