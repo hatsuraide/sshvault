@@ -325,7 +325,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.err = msg.err.Error()
 		} else if msg.res != nil && len(msg.res.Errors) > 0 {
-			m.err = fmt.Sprintf("%d of %d changes failed (listed above)", len(msg.res.Errors), len(msg.res.Actions))
+			m.err = fmt.Sprintf("%d of %d changes failed (listed above)", len(msg.res.Errors), msg.res.Changes())
 		} else {
 			m.notice = "sync finished"
 		}
@@ -1222,7 +1222,7 @@ func (m model) viewSync() string {
 	if m.syncDry {
 		b.WriteString(cTitle.Render("Dry run — nothing was changed") + "\n")
 	}
-	if len(m.syncRes.Actions) == 0 {
+	if m.syncRes.Changes() == 0 {
 		b.WriteString(cOK.Render("already in sync") + "\n")
 	}
 	for i, a := range m.syncRes.Actions {
@@ -1230,7 +1230,11 @@ func (m model) viewSync() string {
 			b.WriteString(cDim.Render(fmt.Sprintf("… and %d more", len(m.syncRes.Actions)-i)) + "\n")
 			break
 		}
-		b.WriteString("  " + a.String() + "\n")
+		if a.Info() {
+			b.WriteString(cDim.Render("  "+a.String()) + "\n")
+		} else {
+			b.WriteString("  " + a.String() + "\n")
+		}
 	}
 	for _, e := range m.syncRes.Errors {
 		b.WriteString(hang("  ✗ ", e.Error(), m.w, cErr) + "\n")

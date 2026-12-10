@@ -110,7 +110,7 @@ func runSync(args []string) error {
 		for _, a := range res.Actions {
 			fmt.Println(" ", a)
 		}
-		if len(res.Actions) == 0 {
+		if res.Changes() == 0 {
 			fmt.Println("  already in sync")
 		}
 		for _, e := range res.Errors {
@@ -124,7 +124,7 @@ func runSync(args []string) error {
 		return err
 	}
 	if res != nil && len(res.Errors) > 0 {
-		return fmt.Errorf("%d of %d operations failed", len(res.Errors), len(res.Actions))
+		return fmt.Errorf("%d of %d changes failed", len(res.Errors), res.Changes())
 	}
 	return nil
 }
