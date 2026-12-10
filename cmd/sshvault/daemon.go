@@ -3,13 +3,16 @@ package main
 import (
 	"fmt"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/hatsuraide/sshvault/internal/agent"
+	"github.com/hatsuraide/sshvault/internal/app"
 	"github.com/hatsuraide/sshvault/internal/keyring"
 	"github.com/hatsuraide/sshvault/internal/settings"
 	"github.com/hatsuraide/sshvault/internal/sshconfig"
-	"github.com/hatsuraide/sshvault/internal/termix"
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
@@ -27,8 +30,14 @@ func runDaemon() error {
 	}
 	if cfg.Termix.Enabled && cfg.Termix.URL != "" && cfg.Termix.Direction != "" {
 		d.SyncInterval = time.Duration(cfg.Termix.IntervalSeconds) * time.Second
-		d.SyncFunc = func(st *vault.Store) (string, error) { return daemonSync(cfg, st) }
+		d.SyncFunc = func(st *vault.Store) (string, *vault.Store, error) { return daemonSync(cfg, st) }
 	}
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
+	go func() {
+		<-sig
+		d.Shutdown() // remove pushed keys, close and delete the sockets
+	}()
 	return d.Run()
 }
 
@@ -62,29 +71,17 @@ func runUnlock() error {
 	return nil
 }
 
-// daemonSync is one unattended Termix sync on the daemon's store.
-func daemonSync(cfg settings.Settings, st *vault.Store) (string, error) {
-	c, err := termixConnect(cfg.Termix, false)
+// daemonSync is one unattended Termix sync (no prompts: a 2FA account must use an API key).
+func daemonSync(cfg settings.Settings, st *vault.Store) (string, *vault.Store, error) {
+	res, next, err := app.RunSync(st, cfg, false, false, cfg.Termix.Direction, nil)
 	if err != nil {
-		return "", err
-	}
-	if err := st.Refresh(); err != nil { // start from the newest on-disk state
-		return "", err
-	}
-	res, err := termix.Sync(st.Doc, c, termix.Options{Direction: cfg.Termix.Direction})
-	if err != nil {
-		return "", err
-	}
-	if res.Changed {
-		if err := st.SaveMerged(); err != nil {
-			return "", err
-		}
+		return "", nil, err
 	}
 	if len(res.Errors) > 0 {
-		return "", fmt.Errorf("%d operations failed, first: %v", len(res.Errors), res.Errors[0])
+		return "", next, fmt.Errorf("%d operations failed, first: %v", len(res.Errors), res.Errors[0])
 	}
 	if len(res.Actions) == 0 {
-		return "", nil
+		return "", next, nil
 	}
-	return fmt.Sprintf("%d changes", len(res.Actions)), nil
+	return fmt.Sprintf("%d changes", len(res.Actions)), next, nil
 }

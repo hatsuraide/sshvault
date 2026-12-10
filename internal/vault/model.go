@@ -27,14 +27,19 @@ const (
 // Every entry carries UpdatedAt so two copies of the vault can be merged
 // per entry; deletions are kept as tombstones (Deleted = true).
 type Entry struct {
-	ID        string    `json:"id"`
-	Kind      Kind      `json:"kind"`
-	Name      string    `json:"name"`
-	Folder    string    `json:"folder,omitempty"` // environment / Termix folder
-	Tags      []string  `json:"tags,omitempty"`
-	Notes     string    `json:"notes,omitempty"`
-	TermixID  int       `json:"termixId,omitempty"`
-	NoSync    bool      `json:"noSync,omitempty"` // never push to Termix (e.g. inline host auth)
+	ID       string   `json:"id"`
+	Kind     Kind     `json:"kind"`
+	Name     string   `json:"name"`
+	Folder   string   `json:"folder,omitempty"` // environment / Termix folder
+	Tags     []string `json:"tags,omitempty"`
+	Notes    string   `json:"notes,omitempty"`
+	TermixID int      `json:"termixId,omitempty"`
+	NoSync   bool     `json:"noSync,omitempty"` // never push to Termix (e.g. inline host auth)
+
+	// SyncBase is a hash of the synced fields as they were when the vault and
+	// Termix last agreed. Comparing each side's current content with it tells
+	// which side changed, without trusting two unsynchronised clocks.
+	SyncBase  string    `json:"syncBase,omitempty"`
 	UpdatedAt time.Time `json:"updatedAt"`
 	Deleted   bool      `json:"deleted,omitempty"`
 
@@ -114,14 +119,63 @@ func (d *Document) PutAt(e *Entry, t time.Time) {
 	e.UpdatedAt = t.UTC()
 }
 
-// Delete turns an entry into a tombstone, dropping its secrets.
+// Delete turns an entry into a tombstone, dropping its secrets, and clears
+// references to it (a host's credential or jump host).
 func (d *Document) Delete(id string) bool {
 	e := d.Get(id)
 	if e == nil || e.Deleted {
 		return false
 	}
-	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, Deleted: true, UpdatedAt: time.Now().UTC()}
+	now := time.Now().UTC()
+	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, Deleted: true, UpdatedAt: now}
+	for _, o := range d.Entries {
+		if o.Deleted {
+			continue
+		}
+		changed := false
+		if o.CredentialID == id {
+			o.CredentialID, changed = "", true
+		}
+		if o.JumpHost == id {
+			o.JumpHost, changed = "", true
+		}
+		if changed {
+			o.UpdatedAt = now
+		}
+	}
 	return true
+}
+
+// Clone returns a deep copy, so long operations can work without sharing
+// memory with goroutines that read the original.
+func (d *Document) Clone() *Document {
+	c := &Document{Version: d.Version, Entries: make([]*Entry, len(d.Entries))}
+	for i, e := range d.Entries {
+		x := *e
+		x.Tags = append([]string(nil), e.Tags...)
+		x.Patterns = append([]string(nil), e.Patterns...)
+		c.Entries[i] = &x
+	}
+	return c
+}
+
+// DropDangling clears references to missing or deleted entries; it reports
+// whether anything changed.
+func (d *Document) DropDangling() bool {
+	changed := false
+	ok := func(id string) bool { e := d.Get(id); return e != nil && !e.Deleted }
+	for _, e := range d.Entries {
+		if e.Deleted {
+			continue
+		}
+		if e.CredentialID != "" && !ok(e.CredentialID) {
+			e.CredentialID, changed = "", true
+		}
+		if e.JumpHost != "" && (!ok(e.JumpHost) || e.JumpHost == e.ID) {
+			e.JumpHost, changed = "", true
+		}
+	}
+	return changed
 }
 
 // Merge folds other into d: per entry the newest UpdatedAt wins; on an exact

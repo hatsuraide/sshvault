@@ -63,7 +63,7 @@ Import what you already have: `sshvault import keys <file|dir>`, `sshvault impor
 | `termix setup`, `sync [--dry-run] [--prune] [--direction D]` | Termix |
 | `daemon`, `install`, `uninstall` | service |
 
-The passphrase is prompted or read from `$SSHVAULT_PASSPHRASE`.
+The passphrase is prompted or read from `$SSHVAULT_PASSPHRASE` (the daemon also auto-unlocks from it). Passphrases of imported keys can be given with `$SSHVAULT_KEY_PASSPHRASE` instead of `--passphrase`, which is visible in `ps`. `$SSHVAULT_VAULT` and `$SSHVAULT_SOCKET` override the vault and agent socket paths. Hostnames, users and patterns with spaces, quotes, `%` or other special characters are rejected (they would otherwise be injected into the generated ssh config), also when they come from Termix.
 
 ## Settings
 
@@ -90,7 +90,7 @@ sshvault sync
 - Vault credentials map to Termix credentials; hosts use `authType: credential`. Private keys come back through a host that uses the credential, so a credential no host uses is pulled as public-key-only.
 - Per entry the **newest `updatedAt` wins**. Nothing is deleted on either side unless you pass `--prune`.
 - Pattern-only hosts (no hostname) stay local. Only the first jump host is synced.
-- **Unattended sync (the daemon) needs a password without 2FA or a full-scope API key.** An admin creates one with `POST /users/api-keys` and `"scopes": ["full"]` (omitting scopes gives a read-only key, which can only pull). A TOTP code cannot be reused within the same 30 seconds.
+- **Unattended sync (the daemon) needs a password without 2FA or a full-scope API key.** An admin creates one with `POST /users/api-keys` and `"scopes": ["full"]`, plus `userId` and `name` (omitting scopes gives a read-only key, which can only pull). A TOTP code cannot be reused within the same 30 seconds.
 
 ## Security notes
 

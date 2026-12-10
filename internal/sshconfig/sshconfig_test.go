@@ -9,9 +9,11 @@ import (
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
+const testPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRW/RmQHT7veNFbGy9MJ1yGrXB2qThJOGZmVLed91om test"
+
 func TestRenderAndWrite(t *testing.T) {
 	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "my key", CredType: vault.CredKey, PublicKey: "ssh-ed25519 AAAA test", Username: "root"})
+	d.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "my key", CredType: vault.CredKey, PublicKey: testPub, Username: "root"})
 	d.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
 	d.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: "c1", JumpHost: "j"})
 	d.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan-env", Patterns: []string{"*.lan", "10.3.0.*"}, CredentialID: "c1"})
@@ -24,7 +26,7 @@ func TestRenderAndWrite(t *testing.T) {
 	s := string(got)
 	for _, want := range []string{
 		"Host web\n    HostName 10.0.0.5\n    Port 2222\n    User root\n",
-		"IdentityFile " + filepath.Join(dir, "pub", "my-key.pub"),
+		"IdentityFile " + filepath.Join(dir, "pub", "my-key-c1.pub"),
 		"IdentitiesOnly yes", "ProxyJump bastion", "Host *.lan 10.3.0.*\n",
 	} {
 		if !strings.Contains(s, want) {
@@ -39,5 +41,56 @@ func TestRenderAndWrite(t *testing.T) {
 	Write(d, out, filepath.Join(dir, "pub"))
 	if _, err := os.Stat(filepath.Join(dir, "pub", "stale.pub")); !os.IsNotExist(err) {
 		t.Error("stale pub not removed")
+	}
+}
+
+// Hostile values (as a Termix server or a shared host could supply) must never
+// reach the config as directives.
+func TestRenderRejectsInjection(t *testing.T) {
+	d := vault.NewDocument()
+	d.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "../../evil", CredType: vault.CredKey, PublicKey: testPub})
+	d.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "pwn\nMatch exec \"touch /tmp/x\"", Hostname: "10.0.0.1\nProxyCommand sh -c id", CredentialID: "c1"})
+	d.Put(&vault.Entry{ID: "h2", Kind: vault.KindHost, Name: "u", Hostname: "ok.example.com", User: "root\nLocalCommand id"})
+	d.Put(&vault.Entry{ID: "h3", Kind: vault.KindHost, Name: "p", Hostname: "p.example.com", Patterns: []string{"*.lan\nMatch all", "ok.lan", "a b"}})
+	d.Put(&vault.Entry{ID: "h4", Kind: vault.KindHost, Name: "dash", Hostname: "-oProxyCommand=id"})
+	d.Put(&vault.Entry{ID: "h5", Kind: vault.KindHost, Name: "pct", Hostname: "%h.example.com"})
+	dir := t.TempDir()
+	out := filepath.Join(dir, "sshvault.conf")
+	if err := Write(d, out, filepath.Join(dir, "pub")); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := os.ReadFile(out)
+	for _, line := range strings.Split(string(b), "\n") {
+		l := strings.TrimSpace(line)
+		for _, bad := range []string{"Match", "ProxyCommand", "LocalCommand", "touch", "-oProxy", "%h"} {
+			if strings.HasPrefix(l, bad) || (strings.Contains(l, bad) && !strings.HasPrefix(l, "#")) {
+				t.Errorf("injected content %q in line %q\n%s", bad, line, b)
+			}
+		}
+	}
+	if !strings.Contains(string(b), "Host p ok.lan") {
+		t.Errorf("valid pattern dropped or invalid kept:\n%s", b)
+	}
+	// pub file stays inside the pub dir
+	matches, _ := filepath.Glob(filepath.Join(dir, "pub", "*.pub"))
+	if len(matches) != 1 || !strings.HasPrefix(filepath.Base(matches[0]), "..-..-evil-c1") {
+		t.Errorf("pub files: %v", matches)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "evil-c1.pub")); err == nil {
+		t.Error("pub file escaped its directory")
+	}
+}
+
+func TestAliasCollisionsAndJumpLoops(t *testing.T) {
+	d := vault.NewDocument()
+	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "a b", Hostname: "1.1.1.1", JumpHost: "b"})
+	d.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "a-b", Hostname: "2.2.2.2", JumpHost: "a"})
+	d.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "self", Hostname: "3.3.3.3", JumpHost: "s"})
+	s := Render(d, func(*vault.Entry) string { return "x" })
+	if strings.Contains(s, "ProxyJump") {
+		t.Errorf("loop must not render ProxyJump:\n%s", s)
+	}
+	if !strings.Contains(s, "Host a-b\n") || !strings.Contains(s, "Host a-b-2\n") {
+		t.Errorf("alias collision not resolved:\n%s", s)
 	}
 }

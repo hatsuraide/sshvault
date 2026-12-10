@@ -63,7 +63,11 @@ func runImport(args []string) error {
 		if len(f.pos) == 0 {
 			return fmt.Errorf(importUsage)
 		}
-		rep = importer.Keys(s.Doc, f.pos, f.get("passphrase"))
+		pass := f.get("passphrase")
+		if pass == "" {
+			pass = os.Getenv("SSHVAULT_KEY_PASSPHRASE")
+		}
+		rep = importer.Keys(s.Doc, f.pos, pass)
 	case "ssh-config":
 		paths := f.pos
 		if len(paths) == 0 {

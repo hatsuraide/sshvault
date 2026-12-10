@@ -75,9 +75,10 @@ type statusMsg struct {
 	err error
 }
 type syncDoneMsg struct {
-	res *termix.Result
-	err error
-	dry bool
+	res   *termix.Result
+	store *vault.Store // the merged store to continue with (nil on error)
+	err   error
+	dry   bool
 }
 
 func newModel(cfg settings.Settings, st *vault.Store) model {
@@ -239,6 +240,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 	case syncDoneMsg:
 		m.syncing, m.syncRes, m.syncDry = false, msg.res, msg.dry
+		if msg.store != nil && !msg.dry {
+			m.st = msg.store
+		}
 		if msg.err != nil {
 			m.err = msg.err.Error()
 		} else if msg.res != nil && len(msg.res.Errors) > 0 {
@@ -303,7 +307,7 @@ func (m model) submit() (tea.Model, tea.Cmd) {
 		}
 		m.st = st
 		app.Unlock(m.cfg, f.getRaw("pass"))
-		m.mode, m.form = modeMain, nil
+		m.mode, m.form, m.err = modeMain, nil, ""
 	case "wiz-termix":
 		if u := f.get("url"); u != "" {
 			t := m.cfg.Termix
@@ -400,8 +404,21 @@ func (m model) submitHost() (tea.Model, tea.Cmd) {
 		}
 		e.JumpHost = je.ID
 	}
-	e.Name, e.Hostname, e.Port, e.User, e.Folder = name, f.get("hostname"), port, f.get("user"), f.get("folder")
-	e.Patterns = strings.Fields(f.get("patterns"))
+	hostname, user := f.get("hostname"), f.get("user")
+	if hostname != "" && !vault.ValidHostname(hostname) {
+		return m.fail(fmt.Errorf("hostname must not contain spaces, quotes, %% or other special characters"))
+	}
+	if user != "" && !vault.ValidUser(user) {
+		return m.fail(fmt.Errorf("user must not contain spaces, quotes, %% or other special characters"))
+	}
+	pats := strings.Fields(f.get("patterns"))
+	for _, p := range pats {
+		if !vault.ValidPattern(p) {
+			return m.fail(fmt.Errorf("invalid pattern %q", p))
+		}
+	}
+	e.Name, e.Hostname, e.Port, e.User, e.Folder = name, hostname, port, user, f.get("folder")
+	e.Patterns = pats
 	if e.Hostname == "" && len(e.Patterns) == 0 {
 		return m.fail(fmt.Errorf("give a hostname or at least one pattern"))
 	}
@@ -482,6 +499,9 @@ func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	}
 	m.cfg, m.form, m.err = c, nil, ""
 	m.notice = "settings saved — restart the daemon to apply: systemctl --user restart sshvault"
+	if app.InsecureURL(c.Termix.URL) {
+		m.err = "warning: the Termix URL uses plain http; use https"
+	}
 	return m, nil
 }
 
@@ -512,6 +532,13 @@ func (m model) selected() *vault.Entry {
 
 func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	k := msg.String()
+	if m.syncing { // the sync works on a copy of the vault: no edits until it is merged back
+		switch k {
+		case "q", "tab", "shift+tab", "left", "right", "h", "l", "1", "2", "3", "4", "5":
+		default:
+			return m, nil
+		}
+	}
 	if m.confirm != "" {
 		if k == "y" {
 			m.st.Doc.Delete(m.confirm)
@@ -591,8 +618,8 @@ func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			dry := k == "d"
 			st, cfg := m.st, m.cfg
 			return m, func() tea.Msg {
-				res, err := app.RunSync(st, cfg, dry, false, "", nil)
-				return syncDoneMsg{res, err, dry}
+				res, next, err := app.RunSync(st, cfg, dry, false, "", nil)
+				return syncDoneMsg{res, next, err, dry}
 			}
 		}
 	}
@@ -863,7 +890,7 @@ func (m model) card(e *vault.Entry) string {
 func (m model) viewSettings() string {
 	c, t := m.cfg, m.cfg.Termix
 	var b strings.Builder
-	row := func(k, v string) { b.WriteString(cLabel.Render(pad(k, 22)) + v + "\n") }
+	row := func(k, v string) { b.WriteString(cLabel.Render(pad(k, 26)) + v + "\n") }
 	row("Vault file", c.VaultPath)
 	row("Agent mode", c.Agent.Mode)
 	row("Agent socket", c.Agent.Socket)

@@ -11,24 +11,6 @@ import (
 	"github.com/hatsuraide/sshvault/internal/termix"
 )
 
-func termixConnect(t settings.Termix, interactive bool) (*termix.Client, error) {
-	var totp func() (string, error)
-	if interactive {
-		totp = func() (string, error) {
-			code, err := readSecret("Termix 2FA code: ")
-			code = strings.TrimSpace(code)
-			if code == "" {
-				if err != nil { // no terminal and no stdin: an unattended run
-					return "", fmt.Errorf("Termix requires a 2FA code but none was provided (stdin is not a terminal); use an API key (sshvault termix setup --api-key) for unattended sync")
-				}
-				return "", fmt.Errorf("empty 2FA code")
-			}
-			return code, nil
-		}
-	}
-	return app.TermixConnect(t, totp)
-}
-
 func runTermix(args []string) error {
 	if len(args) == 0 || args[0] != "setup" {
 		return fmt.Errorf("usage: termix setup --url URL --user NAME [--api-key] [--direction two-way|push|pull] [--interval SECONDS]")
@@ -56,6 +38,9 @@ func runTermix(args []string) error {
 	}
 	if t.URL == "" || t.Username == "" {
 		return fmt.Errorf("--url and --user are required")
+	}
+	if app.InsecureURL(t.URL) {
+		fmt.Fprintln(os.Stderr, "warning: this URL uses plain http; your password/API key and all synced keys travel unencrypted. Use https.")
 	}
 	prompt, isKey := "Termix password: ", false
 	if f.on["api-key"] {
@@ -101,39 +86,43 @@ func runSync(args []string) error {
 	if err != nil {
 		return err
 	}
-	t := cfg.Termix
-	if !t.Enabled {
-		return fmt.Errorf("termix sync is disabled (run: sshvault termix setup ...)")
-	}
-	dir := t.Direction
+	dir := cfg.Termix.Direction
 	if v := f.get("direction"); v != "" {
+		if v != "two-way" && v != "push" && v != "pull" {
+			return fmt.Errorf("direction must be two-way, push or pull")
+		}
 		dir = v
 	}
-	c, err := termixConnect(t, true)
-	if err != nil {
-		return err
+	totp := func() (string, error) {
+		code, err := readSecret("Termix 2FA code: ")
+		code = strings.TrimSpace(code)
+		if code == "" {
+			if err != nil { // no terminal and no stdin: an unattended run
+				return "", fmt.Errorf("Termix requires a 2FA code but none was provided (stdin is not a terminal); use an API key (sshvault termix setup --api-key) for unattended sync")
+			}
+			return "", fmt.Errorf("empty 2FA code")
+		}
+		return code, nil
 	}
-	res, err := termix.Sync(s.Doc, c, termix.Options{DryRun: f.on["dry-run"], Prune: f.on["prune"], Direction: dir})
-	if err != nil {
-		return err
-	}
-	for _, a := range res.Actions {
-		fmt.Println(" ", a)
-	}
-	if len(res.Actions) == 0 {
-		fmt.Println("  already in sync")
-	}
-	for _, e := range res.Errors {
-		fmt.Fprintln(os.Stderr, "  error:", e)
-	}
-	if f.on["dry-run"] {
-		fmt.Println("dry run: nothing was changed")
-	} else if res.Changed {
-		if err := commit(s, cfg); err != nil {
-			return err
+	res, _, err := app.RunSync(s, cfg, f.on["dry-run"], f.on["prune"], dir, totp)
+	if res != nil {
+		for _, a := range res.Actions {
+			fmt.Println(" ", a)
+		}
+		if len(res.Actions) == 0 {
+			fmt.Println("  already in sync")
+		}
+		for _, e := range res.Errors {
+			fmt.Fprintln(os.Stderr, "  error:", e)
+		}
+		if f.on["dry-run"] {
+			fmt.Println("dry run: nothing was changed")
 		}
 	}
-	if len(res.Errors) > 0 {
+	if err != nil {
+		return err
+	}
+	if res != nil && len(res.Errors) > 0 {
 		return fmt.Errorf("%d operations failed", len(res.Errors))
 	}
 	return nil

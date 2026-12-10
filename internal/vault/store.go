@@ -8,7 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 
 	"filippo.io/age"
 )
@@ -49,6 +51,7 @@ func Decrypt(data []byte, passphrase string) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
+	id.SetMaxWorkFactor(WorkFactor + 1) // refuse planted files that would cost GiBs of RAM
 	r, err := age.Decrypt(bytes.NewReader(data), id)
 	if err != nil {
 		return nil, ErrWrongPassphrase
@@ -123,8 +126,12 @@ func Open(path, passphrase string) (*Store, error) {
 	return s, nil
 }
 
-// ConflictedCopies finds sibling files that look like sync-conflict copies,
-// e.g. "vault (conflicted copy 2026-12-10).svlt" or "vault.sync-conflict-*.svlt".
+var conflictMid = regexp.MustCompile(`^( \(.*conflicted copy.*\)|\.sync-conflict-[0-9A-Za-z-]+)$`)
+
+// ConflictedCopies finds sibling files that are sync-conflict copies of this
+// vault: "vault (conflicted copy 2026-12-10).svlt" (Nextcloud, Dropbox) or
+// "vault.sync-conflict-20261210-101010-ABCDEFG.svlt" (Syncthing). Anything
+// else, such as another vault that merely starts with the same name, is left alone.
 func ConflictedCopies(path string) []string {
 	dir, base := filepath.Split(path)
 	ext := filepath.Ext(base)
@@ -136,11 +143,10 @@ func ConflictedCopies(path string) []string {
 	var out []string
 	for _, e := range ents {
 		n := e.Name()
-		if n == base || e.IsDir() || !strings.HasPrefix(n, stem) || !strings.HasSuffix(n, ext) {
+		if n == base || !e.Type().IsRegular() || !strings.HasPrefix(n, stem) || !strings.HasSuffix(n, ext) {
 			continue
 		}
-		mid := strings.ToLower(n[len(stem) : len(n)-len(ext)])
-		if strings.Contains(mid, "conflict") {
+		if conflictMid.MatchString(n[len(stem) : len(n)-len(ext)]) {
 			out = append(out, filepath.Join(filepath.Dir(path), n))
 		}
 	}
@@ -166,16 +172,38 @@ func (s *Store) Refresh() error {
 	return nil
 }
 
-// SaveMerged is Refresh followed by Save.
-func (s *Store) SaveMerged() error {
+// SaveMerged is kept for callers that want to be explicit; Save always merges.
+func (s *Store) SaveMerged() error { return s.Save() }
+
+// lockFile takes an exclusive advisory lock so concurrent writers (CLI, TUI,
+// daemon sync) cannot lose each other's changes.
+func lockFile(path string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+}
+
+// Save merges whatever is on disk into the in-memory document (so edits made
+// meanwhile by another process or device are kept), then re-encrypts and
+// atomically replaces the vault file (mode 600), all under a file lock.
+func (s *Store) Save() error {
+	unlock, err := lockFile(s.Path + ".lock")
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	if err := s.Refresh(); err != nil {
 		return err
 	}
-	return s.Save()
-}
-
-// Save re-encrypts and atomically replaces the vault file (mode 600).
-func (s *Store) Save() error {
 	data, err := Encrypt(s.Doc, s.Passphrase)
 	if err != nil {
 		return err

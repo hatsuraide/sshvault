@@ -3,6 +3,7 @@ package app
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 
@@ -101,34 +102,50 @@ func SaveTermixSecret(t settings.Termix, secret string, totp func() (string, err
 	return nil
 }
 
-// RunSync performs one Termix sync, saving the vault (merged) if it changed.
-func RunSync(st *vault.Store, cfg settings.Settings, dryRun, prune bool, direction string, totp func() (string, error)) (*termix.Result, error) {
+// RunSync performs one Termix sync. It works on a deep copy of st (so callers
+// that share st with other goroutines never race with it), merges in whatever
+// is on disk, and saves the result if anything changed. The returned store is
+// the one to use afterwards (nil on error).
+func RunSync(st *vault.Store, cfg settings.Settings, dryRun, prune bool, direction string, totp func() (string, error)) (*termix.Result, *vault.Store, error) {
 	if !cfg.Termix.Enabled {
-		return nil, fmt.Errorf("termix sync is disabled")
+		return nil, nil, fmt.Errorf("termix sync is disabled")
 	}
 	c, err := TermixConnect(cfg.Termix, totp)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if direction == "" {
 		direction = cfg.Termix.Direction
 	}
-	if !dryRun {
-		if err := st.Refresh(); err != nil {
-			return nil, err
-		}
+	work := &vault.Store{Path: st.Path, Passphrase: st.Passphrase, Doc: st.Doc.Clone()}
+	if err := work.Refresh(); err != nil { // start from the newest on-disk state
+		return nil, nil, err
 	}
-	res, err := termix.Sync(st.Doc, c, termix.Options{DryRun: dryRun, Prune: prune, Direction: direction})
+	res, err := termix.Sync(work.Doc, c, termix.Options{DryRun: dryRun, Prune: prune, Direction: direction})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	if res.Changed && !dryRun {
-		if err := st.SaveMerged(); err != nil {
-			return res, err
+	if dryRun {
+		return res, st, nil // nothing was applied
+	}
+	if res.Changed {
+		if err := work.Save(); err != nil {
+			return res, nil, err
 		}
-		if err := WriteSSHConfig(st, cfg); err != nil {
-			return res, err
+		if err := WriteSSHConfig(work, cfg); err != nil {
+			return res, work, err
 		}
 	}
-	return res, nil
+	return res, work, nil
+}
+
+// InsecureURL reports whether the Termix URL sends the password over plain
+// http to a non-local host.
+func InsecureURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "http" {
+		return false
+	}
+	h := u.Hostname()
+	return h != "localhost" && h != "::1" && !strings.HasPrefix(h, "127.")
 }

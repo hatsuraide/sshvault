@@ -5,6 +5,7 @@ package importer
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -52,7 +53,7 @@ func Keys(doc *vault.Document, paths []string, passphrase string) *Report {
 		ents, _ := os.ReadDir(p)
 		for _, e := range ents {
 			n := e.Name()
-			if e.IsDir() || strings.HasSuffix(n, ".pub") || n == "known_hosts" || n == "authorized_keys" || n == "config" {
+			if !e.Type().IsRegular() || strings.HasSuffix(n, ".pub") || n == "known_hosts" || n == "authorized_keys" || n == "config" {
 				continue
 			}
 			files = append(files, filepath.Join(p, n))
@@ -68,12 +69,34 @@ func Keys(doc *vault.Document, paths []string, passphrase string) *Report {
 	return r
 }
 
-func importKeyFile(doc *vault.Document, f, passphrase string) (*vault.Entry, error) {
-	raw, err := os.ReadFile(f)
+// readSmallFile reads a regular file of at most max bytes. It never opens
+// FIFOs, devices or huge files (an IdentityFile pointing at /dev/zero or a
+// FIFO must not hang or exhaust memory).
+func readSmallFile(path string, max int64) ([]byte, error) {
+	fi, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if len(raw) > 64*1024 || !strings.Contains(string(raw), "PRIVATE KEY") {
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file")
+	}
+	if fi.Size() > max {
+		return nil, fmt.Errorf("file too large")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(io.LimitReader(f, max))
+}
+
+func importKeyFile(doc *vault.Document, f, passphrase string) (*vault.Entry, error) {
+	raw, err := readSmallFile(f, 64*1024)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.Contains(string(raw), "PRIVATE KEY") {
 		return nil, fmt.Errorf("not a private key")
 	}
 	name := stem(f)
@@ -94,14 +117,13 @@ type Block struct {
 
 // ParseSSHConfig parses Host blocks (Include/Match are ignored).
 func ParseSSHConfig(path string) ([]Block, error) {
-	f, err := os.Open(path)
+	data, err := readSmallFile(path, 4<<20)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
 	var out []Block
 	var cur *Block
-	sc := bufio.NewScanner(f)
+	sc := bufio.NewScanner(strings.NewReader(string(data)))
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -155,7 +177,7 @@ func SSHConfig(doc *vault.Document, paths []string) *Report {
 	}
 	var jumps []pending
 	for _, path := range paths {
-		if b, err := os.ReadFile(path); err == nil && strings.HasPrefix(string(b), sshconfig.Header[:20]) {
+		if b, err := readSmallFile(path, 4<<20); err == nil && strings.HasPrefix(string(b), sshconfig.Header[:20]) {
 			r.skip(path + ": generated file")
 			continue
 		}
@@ -167,14 +189,26 @@ func SSHConfig(doc *vault.Document, paths []string) *Report {
 		for _, bl := range blocks {
 			name, pats := "", []string{}
 			for _, p := range bl.Patterns {
-				if isWild(p) {
+				switch {
+				case isWild(p):
 					pats = append(pats, p)
-				} else if name == "" {
+				case name == "":
 					name = p
+				default:
+					pats = append(pats, p) // extra alias: keep it resolvable
 				}
 			}
 			if name == "" {
 				r.skip(path + ": pattern-only block " + strings.Join(bl.Patterns, " "))
+				continue
+			}
+			bad := !vault.ValidHostname(name) || (bl.HostName != "" && !vault.ValidHostname(bl.HostName)) ||
+				(bl.User != "" && !vault.ValidUser(bl.User))
+			for _, p := range pats {
+				bad = bad || !vault.ValidPattern(p)
+			}
+			if bad {
+				r.skip(path + ": host " + sshconfig.Alias(name) + " has unsupported characters")
 				continue
 			}
 			e := doc.FindKind(vault.KindHost, name)
@@ -217,7 +251,10 @@ func SSHConfig(doc *vault.Document, paths []string) *Report {
 func credFor(doc *vault.Document, identity string) *vault.Entry {
 	p := expand(identity)
 	if strings.HasSuffix(p, ".pub") {
-		b, err := os.ReadFile(p)
+		if e, err := importKeyFile(doc, strings.TrimSuffix(p, ".pub"), ""); err == nil {
+			return e // the private half sits next to it
+		}
+		b, err := readSmallFile(p, 16*1024)
 		if err != nil {
 			return nil
 		}
@@ -230,7 +267,7 @@ func credFor(doc *vault.Document, identity string) *vault.Entry {
 		return e
 	}
 	// maybe an existing credential already covers this key via its .pub
-	if b, err := os.ReadFile(p + ".pub"); err == nil {
+	if b, err := readSmallFile(p+".pub", 16*1024); err == nil {
 		return doc.FindCredentialByPublic(string(b))
 	}
 	return nil
@@ -250,7 +287,11 @@ func Envs(doc *vault.Document, envDir, keyDir string) *Report {
 			sc := bufio.NewScanner(f)
 			for sc.Scan() {
 				if l := strings.TrimSpace(sc.Text()); l != "" && !strings.HasPrefix(l, "#") {
-					pats = append(pats, strings.Fields(l)...)
+					for _, p := range strings.Fields(l) {
+						if vault.ValidPattern(p) {
+							pats = append(pats, p)
+						}
+					}
 				}
 			}
 			f.Close()

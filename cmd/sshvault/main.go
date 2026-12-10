@@ -37,14 +37,14 @@ Usage: sshvault [command] [args]      (no command: open the interactive TUI)
   init                      create a new vault
   list [hosts|credentials]  list entries
   show <name> [--secrets]   show one entry (secrets hidden unless --secrets)
-  add-key <name> <keyfile> [--passphrase P] [--user U]
-  add-password <name> [--user U]        (password read from prompt)
+  add-key <name> <keyfile> [--passphrase P | $SSHVAULT_KEY_PASSPHRASE] [--user U] [--folder F] [--force]
+  add-password <name> [--user U] [--folder F]   (password read from prompt)
   add-host <name> <hostname> [--port N] [--user U] [--cred NAME] [--jump HOST] [--folder F] [--pattern P]...
   import keys <file|dir>...      import private key files
   import ssh-config [file...]    import Host blocks (+ their keys) from ssh config
-  import envs                    import the legacy ~/.config/ssh-envs setup
+  import envs [--env-dir D] [--key-dir D]   import the legacy ~/.config/ssh-envs setup
   sshconfig [--print]       (re)generate ~/.ssh/config.d/sshvault.conf
-  termix setup --url U --user N [--api-key] [--direction D]   log in and store the secret in the keyring
+  termix setup --url U --user N [--api-key] [--direction D] [--interval S]   log in and store the secret in the keyring
   sync [--dry-run] [--prune] [--direction two-way|push|pull]   sync with Termix
   rm <name>                 delete an entry (leaves a tombstone)
   export-key <name>         print a private key to stdout

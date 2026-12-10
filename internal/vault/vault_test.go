@@ -122,3 +122,82 @@ func TestSaveMergedKeepsConcurrentEdits(t *testing.T) {
 		t.Fatalf("lost an edit: %d entries", len(c.Doc.Live("")))
 	}
 }
+
+// Several writers that each loaded the vault earlier must not lose each other's entries.
+func TestConcurrentWritersKeepEverything(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "v.svlt")
+	if _, err := Create(p, "pw"); err != nil {
+		t.Fatal(err)
+	}
+	const n = 8
+	stores := make([]*Store, n)
+	for i := range stores {
+		s, err := Open(p, "pw")
+		if err != nil {
+			t.Fatal(err)
+		}
+		stores[i] = s
+	}
+	done := make(chan error, n)
+	for i, s := range stores {
+		go func() {
+			s.Doc.Put(&Entry{ID: string(rune('a' + i)), Kind: KindHost, Name: string(rune('a' + i))})
+			done <- s.Save()
+		}()
+	}
+	for range stores {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	final, _ := Open(p, "pw")
+	if got := len(final.Doc.Live("")); got != n {
+		t.Fatalf("lost writes: %d of %d entries survived", got, n)
+	}
+}
+
+func TestSavingOverGarbageOrWrongPassphraseRefuses(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "v.svlt")
+	s, _ := Create(p, "pw")
+	os.WriteFile(p, []byte("not a vault"), 0o600)
+	if err := s.Save(); err == nil {
+		t.Fatal("must not overwrite a file it cannot decrypt")
+	}
+	if b, _ := os.ReadFile(p); string(b) != "not a vault" {
+		t.Fatal("file was overwritten")
+	}
+}
+
+func TestDeleteClearsReferences(t *testing.T) {
+	d := NewDocument()
+	d.Put(&Entry{ID: "c", Kind: KindCredential, Name: "c"})
+	d.Put(&Entry{ID: "j", Kind: KindHost, Name: "j", Hostname: "j"})
+	d.Put(&Entry{ID: "h", Kind: KindHost, Name: "h", Hostname: "h", CredentialID: "c", JumpHost: "j"})
+	d.Delete("c")
+	d.Delete("j")
+	if h := d.Get("h"); h.CredentialID != "" || h.JumpHost != "" {
+		t.Fatalf("dangling references: %+v", h)
+	}
+}
+
+func TestValidators(t *testing.T) {
+	for _, bad := range []string{"", "a b", "a\nb", "-oProxyCommand=x", "h%h", `a"b`, "a;b", "a$(id)", "x\x00y"} {
+		if ValidHostname(bad) {
+			t.Errorf("hostname %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"example.com", "10.0.0.1", "fe80::1", "[::1]", "host_1.lan"} {
+		if !ValidHostname(good) {
+			t.Errorf("hostname %q rejected", good)
+		}
+	}
+	if !ValidUser("alice") || !ValidUser("alice@corp") || ValidUser("a b") || ValidUser("-x") {
+		t.Error("user validation wrong")
+	}
+	if !ValidPattern("*.lan") || !ValidPattern("!bad.lan") || !ValidPattern("10.3.0.?") || ValidPattern("*.lan\nMatch all") {
+		t.Error("pattern validation wrong")
+	}
+	if _, ok := CanonicalPublicKey("ARBITRARY CONTENT"); ok {
+		t.Error("garbage accepted as public key")
+	}
+}

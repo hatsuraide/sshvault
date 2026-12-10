@@ -67,7 +67,13 @@ func Default() Settings {
 }
 
 // Load reads the settings file over the defaults, then applies env overrides.
-func Load() (Settings, error) {
+func Load() (Settings, error) { return load(true) }
+
+// LoadFile is Load without the environment overrides: what is persisted on
+// disk (used by install, which writes settings into a systemd unit).
+func LoadFile() (Settings, error) { return load(false) }
+
+func load(applyEnv bool) (Settings, error) {
 	s := Default()
 	data, err := os.ReadFile(Path())
 	if err != nil && !os.IsNotExist(err) {
@@ -77,6 +83,9 @@ func Load() (Settings, error) {
 		if err := json.Unmarshal(data, &s); err != nil {
 			return s, err
 		}
+	}
+	if !applyEnv {
+		return s, nil
 	}
 	if v := os.Getenv("SSHVAULT_VAULT"); v != "" {
 		s.VaultPath = v

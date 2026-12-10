@@ -125,6 +125,9 @@ func Uninstall(restoreAgent bool) error {
 	_ = systemctl("daemon-reload")
 	if restoreAgent {
 		_ = systemctl("enable", "--now", "ssh-agent.socket")
+	} else {
+		fmt.Println("note: the stock ssh-agent was not re-enabled, so you have no ssh-agent now.")
+		fmt.Println("      run `systemctl --user enable --now ssh-agent.socket` (or use: sshvault uninstall --restore-agent)")
 	}
 	return nil
 }

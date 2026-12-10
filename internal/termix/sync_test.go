@@ -251,3 +251,58 @@ func TestMarkOwned(t *testing.T) {
 		t.Fatal("must not invent defaultOverrides")
 	}
 }
+
+func TestUnrelatedRemoteEditKeepsLocalEdit(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	web := d.FindKind(vault.KindHost, "web")
+	rh := f.hosts[web.TermixID]
+	rh["pin"], rh["updatedAt"] = true, time.Now().Add(time.Hour).UTC().Format(time.RFC3339) // not a synced field
+	web.Hostname = "10.9.9.9"
+	d.Put(web)
+	run(t, d, f, Options{})
+	if f.hosts[web.TermixID].Str("ip") != "10.9.9.9" || web.Hostname != "10.9.9.9" {
+		t.Fatalf("local edit lost: local %q remote %q", web.Hostname, f.hosts[web.TermixID].Str("ip"))
+	}
+	if f.hosts[web.TermixID]["pin"] != true {
+		t.Fatal("Termix-only field was reset")
+	}
+}
+
+func TestConflictNewestWins(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	web := d.FindKind(vault.KindHost, "web")
+	rh := f.hosts[web.TermixID]
+	web.Folder = "local-folder"
+	d.Put(web)
+	time.Sleep(3 * time.Millisecond)
+	rh["folder"], rh["updatedAt"] = "remote-folder", stamp() // remote edited later
+	run(t, d, f, Options{})
+	if web.Folder != "remote-folder" {
+		t.Fatalf("newer remote edit must win a true conflict, got %q", web.Folder)
+	}
+}
+
+func TestHostileRemoteHostsAreRefused(t *testing.T) {
+	d := vault.NewDocument()
+	f := newFake()
+	f.CreateHost(map[string]any{"name": "evil", "ip": "10.0.0.1\nProxyCommand id", "port": 22, "username": "u", "authType": "none"})
+	f.CreateHost(map[string]any{"name": "evil2", "ip": "ok.example.com", "port": 22, "username": "root\nLocalCommand id", "authType": "none"})
+	f.CreateHost(map[string]any{"name": "dash", "ip": "-oProxyCommand=id", "port": 22, "username": "u", "authType": "none"})
+	f.CreateHost(map[string]any{"name": "fine", "ip": "good.example.com", "port": 22, "username": "u", "authType": "none"})
+	r := run(t, d, f, Options{})
+	if len(d.Live(vault.KindHost)) != 1 || d.FindKind(vault.KindHost, "fine") == nil {
+		t.Fatalf("only the safe host may be imported: %s", verbs(r))
+	}
+}
+
+func TestInvalidRemotePublicKeyIsIgnored(t *testing.T) {
+	d := vault.NewDocument()
+	f := newFake()
+	f.creds[1] = Obj{"id": float64(1), "name": "k", "authType": "key", "publicKey": "ARBITRARY\nCONTENT", "updatedAt": stamp()}
+	run(t, d, f, Options{})
+	if c := d.FindKind(vault.KindCredential, "k"); c == nil || c.PublicKey != "" && strings.Contains(c.PublicKey, "ARBITRARY") {
+		t.Fatalf("garbage public key stored: %+v", c)
+	}
+}

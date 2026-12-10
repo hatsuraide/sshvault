@@ -5,6 +5,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
@@ -66,5 +67,49 @@ func TestEnvsImport(t *testing.T) {
 	e, err := d.UpsertKey("home", raw, "", false)
 	if err != nil || e.ID != c.ID {
 		t.Fatalf("upsert: %v", err)
+	}
+}
+
+func TestImportRefusesFIFOsHugeFilesAndHostileHosts(t *testing.T) {
+	dir := t.TempDir()
+	fifo := filepath.Join(dir, "id_fifo")
+	if err := exec.Command("mkfifo", fifo).Run(); err != nil {
+		t.Skip("no mkfifo")
+	}
+	big := filepath.Join(dir, "id_big")
+	os.WriteFile(big, make([]byte, 200*1024), 0o600)
+	d := vault.NewDocument()
+	done := make(chan *Report)
+	go func() { done <- Keys(d, []string{dir}, "") }() // must not hang on the FIFO
+	select {
+	case r := <-done:
+		if len(r.Added) != 0 {
+			t.Fatalf("nothing should be imported: %+v", r)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("import hung on a FIFO")
+	}
+	cfg := filepath.Join(dir, "config")
+	os.WriteFile(cfg, []byte("Host good alias.example\n  HostName good.example.com\n\nHost bad\n  HostName 10.0.0.1%h\n\nHost evil\n  HostName x\n  User -oProxyCommand=id\n"), 0o600)
+	r := SSHConfig(d, []string{cfg})
+	if d.FindKind(vault.KindHost, "bad") != nil || d.FindKind(vault.KindHost, "evil") != nil {
+		t.Fatalf("unsafe hosts imported: %+v", r)
+	}
+	g := d.FindKind(vault.KindHost, "good")
+	if g == nil || len(g.Patterns) != 1 || g.Patterns[0] != "alias.example" {
+		t.Fatalf("extra alias not kept: %+v", g)
+	}
+}
+
+func TestIdentityFilePubImportsPrivateNextToIt(t *testing.T) {
+	dir := t.TempDir()
+	keygen(t, filepath.Join(dir, "ec"))
+	cfg := filepath.Join(dir, "config")
+	os.WriteFile(cfg, []byte("Host h\n  HostName h.example.com\n  IdentityFile "+dir+"/ec.pub\n"), 0o600)
+	d := vault.NewDocument()
+	SSHConfig(d, []string{cfg})
+	h := d.FindKind(vault.KindHost, "h")
+	if c := d.Get(h.CredentialID); c == nil || c.PrivateKey == "" {
+		t.Fatalf("private key next to the .pub not imported: %+v", c)
 	}
 }

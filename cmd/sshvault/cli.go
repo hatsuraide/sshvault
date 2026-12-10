@@ -130,9 +130,12 @@ func dispatch(cmd string, args []string) error {
 		return nil
 	case "install":
 		f := parseFlags(args, "keep-old-agent")
-		cfg, err := settings.Load()
+		cfg, err := settings.LoadFile() // the service does not inherit this shell's SSHVAULT_* overrides
 		if err != nil {
 			return err
+		}
+		if os.Getenv("SSHVAULT_SOCKET") != "" || os.Getenv("SSHVAULT_VAULT") != "" {
+			fmt.Println("note: SSHVAULT_SOCKET / SSHVAULT_VAULT in this shell are ignored by install; the service uses settings.json")
 		}
 		return install.Install(cfg.Agent.Socket, !f.on["keep-old-agent"])
 	case "uninstall":
@@ -264,7 +267,11 @@ func dispatch(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		e, err := s.Doc.UpsertKey(f.pos[0], raw, f.get("passphrase"), f.on["force"])
+		pass := f.get("passphrase")
+		if pass == "" {
+			pass = os.Getenv("SSHVAULT_KEY_PASSPHRASE") // keeps it out of `ps` and shell history
+		}
+		e, err := s.Doc.UpsertKey(f.pos[0], raw, pass, f.on["force"])
 		if err != nil {
 			return err
 		}
@@ -281,7 +288,7 @@ func dispatch(cmd string, args []string) error {
 	case "add-password":
 		f := parseFlags(args)
 		if len(f.pos) != 1 {
-			return fmt.Errorf("usage: add-password <name> [--user U]")
+			return fmt.Errorf("usage: add-password <name> [--user U] [--folder F]")
 		}
 		pw, err := readSecret("Password to store: ")
 		if err != nil {
@@ -291,9 +298,23 @@ func dispatch(cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		s.Doc.Put(&vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, Name: f.pos[0],
-			CredType: vault.CredPassword, Username: f.get("user"), Password: pw, Folder: f.get("folder")})
-		fmt.Println("added password", f.pos[0])
+		e := s.Doc.FindKind(vault.KindCredential, f.pos[0]) // same name = update
+		verb := "updated"
+		if e == nil {
+			e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, Name: f.pos[0]}
+			verb = "added"
+		} else if e.CredType == vault.CredKey && e.PrivateKey != "" {
+			return fmt.Errorf("%q is a key credential: remove it first or pick another name", f.pos[0])
+		}
+		e.CredType, e.Password = vault.CredPassword, pw
+		if v := f.get("user"); v != "" {
+			e.Username = v
+		}
+		if v := f.get("folder"); v != "" {
+			e.Folder = v
+		}
+		s.Doc.Put(e)
+		fmt.Println(verb, "password", f.pos[0])
 		return commit(s, cfg)
 
 	case "add-host":
@@ -311,9 +332,20 @@ func dispatch(cmd string, args []string) error {
 			e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: f.pos[0]}
 			verb = "added"
 		}
+		if !vault.ValidHostname(f.pos[1]) {
+			return fmt.Errorf("invalid hostname %q (no spaces, quotes, %% or other special characters)", f.pos[1])
+		}
 		e.Hostname = f.pos[1]
 		if v := f.get("user"); v != "" {
+			if !vault.ValidUser(v) {
+				return fmt.Errorf("invalid user %q", v)
+			}
 			e.User = v
+		}
+		for _, p := range f.kv["pattern"] {
+			if !vault.ValidPattern(p) {
+				return fmt.Errorf("invalid pattern %q", p)
+			}
 		}
 		if v := f.get("folder"); v != "" {
 			e.Folder = v

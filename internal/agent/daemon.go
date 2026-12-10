@@ -1,6 +1,10 @@
 // Package agent runs the sshvault ssh-agent daemon: it serves the keys of an
 // unlocked vault on a unix socket and optionally pushes them into another
 // agent. A small control socket lets `sshvault unlock|lock|status` talk to it.
+//
+// Concurrency model: a *vault.Store published into the daemon is never mutated
+// afterwards. Reloads and syncs build a new Store and swap the pointer under
+// d.mu, so readers (agent requests, ssh config rendering) never race with writers.
 package agent
 
 import (
@@ -26,22 +30,28 @@ import (
 // CtlPath is the control socket belonging to an agent socket.
 func CtlPath(agentSock string) string { return agentSock + ".ctl" }
 
+const pushTimeout = 10 * time.Second
+
 type Daemon struct {
 	cfg settings.Settings
 
-	mu     sync.Mutex
-	pass   string
-	store  *vault.Store
-	keys   agent.Agent // in-memory keyring of vault keys; nil when locked
-	pushed map[string]ssh.PublicKey
-	stamp  string // vault file mtime+size at last load
+	mu       sync.Mutex
+	pass     string
+	store    *vault.Store
+	keys     agent.Agent // in-memory keyring of vault keys; nil when locked
+	pushed   map[string]ssh.PublicKey
+	stamp    string // vault file mtime+size observed BEFORE the store was opened
+	lastAuto string // passphrase+stamp of the last failed auto-unlock (avoids retry storms)
+
+	lns []net.Listener
 
 	// OnReload runs (unlocked) after every successful vault (re)load.
 	OnReload func(*vault.Store)
 
-	// SyncFunc, if set, runs periodically while unlocked (Termix sync). It may
-	// modify and save the store and returns a short summary for the log.
-	SyncFunc     func(*vault.Store) (summary string, err error)
+	// SyncFunc, if set, runs periodically while unlocked (Termix sync). It must
+	// not modify the store it is given; it returns the new store to adopt (or
+	// nil for no change) and a short summary for the log.
+	SyncFunc     func(*vault.Store) (summary string, next *vault.Store, err error)
 	SyncInterval time.Duration
 	syncNow      chan struct{}
 	lastSync     time.Time
@@ -74,35 +84,31 @@ func fileStamp(p string) string {
 
 // Unlock opens the vault with passphrase and loads its keys.
 func (d *Daemon) Unlock(pass string) error {
+	stamp := fileStamp(d.cfg.VaultPath) // before Open: a write during Open is noticed later
 	st, err := vault.Open(d.cfg.VaultPath, pass)
 	if err != nil {
 		return err
 	}
 	d.mu.Lock()
-	d.pass, d.store = pass, st
+	d.pass, d.store, d.stamp = pass, st, stamp
 	d.mu.Unlock()
 	return d.load()
 }
 
-// Lock forgets the passphrase and all keys (push mode: removes pushed keys).
-func (d *Daemon) Lock() {
+// Lock forgets the passphrase and all keys and removes pushed keys. A push
+// failure is reported, but the daemon is locked either way.
+func (d *Daemon) Lock() error {
 	d.mu.Lock()
-	d.pass, d.store, d.keys, d.stamp = "", nil, nil, ""
+	d.pass, d.store, d.keys, d.stamp, d.lastAuto = "", nil, nil, "", ""
 	d.mu.Unlock()
-	d.syncPush(nil)
+	return d.syncPush()
 }
 
-// load (re)builds the key set from d.store.
-func (d *Daemon) load() error {
-	d.mu.Lock()
-	st := d.store
-	d.mu.Unlock()
-	if st == nil {
-		return errors.New("locked")
-	}
-	kr := agent.NewKeyring()
-	var pubs []ssh.PublicKey
-	for _, e := range st.Doc.Live(vault.KindCredential) {
+// parseKeys turns the vault's key credentials into agent keys, logging (never
+// printing key material) the ones that cannot be used.
+func parseKeys(doc *vault.Document) []agent.AddedKey {
+	var out []agent.AddedKey
+	for _, e := range doc.Live(vault.KindCredential) {
 		if e.CredType != vault.CredKey || e.PrivateKey == "" {
 			continue
 		}
@@ -117,81 +123,104 @@ func (d *Daemon) load() error {
 			log.Printf("skipping key %q: %v", e.Name, err)
 			continue
 		}
-		if err := kr.Add(agent.AddedKey{PrivateKey: raw, Comment: e.Name}); err != nil {
-			log.Printf("skipping key %q: %v", e.Name, err)
-			continue
+		out = append(out, agent.AddedKey{PrivateKey: raw, Comment: e.Name})
+	}
+	return out
+}
+
+// load (re)builds the key set from d.store.
+func (d *Daemon) load() error {
+	d.mu.Lock()
+	st := d.store
+	d.mu.Unlock()
+	if st == nil {
+		return errors.New("locked")
+	}
+	kr := agent.NewKeyring()
+	for _, k := range parseKeys(st.Doc) {
+		if err := kr.Add(k); err != nil {
+			log.Printf("skipping key %q: %v", k.Comment, err)
 		}
 	}
-	l, _ := kr.List()
-	for _, k := range l {
-		pubs = append(pubs, k)
-	}
 	d.mu.Lock()
+	if d.store != st { // replaced meanwhile (locked, or a newer reload): that one will load
+		d.mu.Unlock()
+		return nil
+	}
 	d.keys = kr
-	d.stamp = fileStamp(d.cfg.VaultPath)
 	d.mu.Unlock()
-	d.syncPush(pubs)
+	if err := d.syncPush(); err != nil {
+		log.Printf("push: %v", err)
+	}
 	if d.OnReload != nil {
 		d.OnReload(st)
 	}
+	l, _ := kr.List()
 	log.Printf("vault loaded: %d keys", len(l))
 	return nil
 }
 
 // syncPush mirrors the loaded keys into the push-target agent (mode push|both).
-func (d *Daemon) syncPush(want []ssh.PublicKey) {
-	if d.cfg.Agent.Mode != "push" && d.cfg.Agent.Mode != "both" {
-		return
+// All network I/O happens outside d.mu and under a deadline, so an
+// unresponsive target can never block the agent itself.
+func (d *Daemon) syncPush() error {
+	if (d.cfg.Agent.Mode != "push" && d.cfg.Agent.Mode != "both") || d.cfg.Agent.PushTarget == "" {
+		return nil
 	}
-	if d.cfg.Agent.PushTarget == "" {
-		return
+	d.mu.Lock()
+	var adds []agent.AddedKey
+	if d.store != nil && d.keys != nil {
+		adds = parseKeys(d.store.Doc)
+	}
+	old := make(map[string]ssh.PublicKey, len(d.pushed))
+	for k, v := range d.pushed {
+		old[k] = v
+	}
+	d.mu.Unlock()
+
+	want := map[string]ssh.PublicKey{}
+	for _, a := range adds {
+		if s, err := ssh.NewSignerFromKey(a.PrivateKey); err == nil {
+			want[string(s.PublicKey().Marshal())] = s.PublicKey()
+		}
 	}
 	conn, err := net.DialTimeout("unix", d.cfg.Agent.PushTarget, 3*time.Second)
 	if err != nil {
-		log.Printf("push: %v", err)
-		return
+		return err
 	}
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(pushTimeout))
 	cl := agent.NewClient(conn)
 
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	wantSet := map[string]bool{}
-	for _, p := range want {
-		wantSet[string(p.Marshal())] = true
-	}
-	for k, p := range d.pushed {
-		if !wantSet[k] {
-			_ = cl.Remove(p)
+	var firstErr error
+	for k, p := range old {
+		if _, keep := want[k]; keep {
+			continue
+		}
+		if err := cl.Remove(p); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("remove pushed key: %w", err)
+		} else if err == nil {
+			d.mu.Lock()
 			delete(d.pushed, k)
+			d.mu.Unlock()
 		}
 	}
-	if d.keys == nil {
-		return
+	for _, a := range adds {
+		s, err := ssh.NewSignerFromKey(a.PrivateKey)
+		if err != nil {
+			continue
+		}
+		if err := cl.Add(a); err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("push %q: %w", a.Comment, err)
+			}
+			continue
+		}
+		d.mu.Lock()
+		d.pushed[string(s.PublicKey().Marshal())] = s.PublicKey()
+		d.mu.Unlock()
 	}
-	// re-add from the vault store so the target gets private keys
-	for _, e := range d.store.Doc.Live(vault.KindCredential) {
-		if e.CredType != vault.CredKey || e.PrivateKey == "" {
-			continue
-		}
-		var raw any
-		var perr error
-		if e.Passphrase != "" {
-			raw, perr = ssh.ParseRawPrivateKeyWithPassphrase([]byte(e.PrivateKey), []byte(e.Passphrase))
-		} else {
-			raw, perr = ssh.ParseRawPrivateKey([]byte(e.PrivateKey))
-		}
-		if perr != nil {
-			continue
-		}
-		if err := cl.Add(agent.AddedKey{PrivateKey: raw, Comment: e.Name}); err != nil {
-			log.Printf("push %q: %v", e.Name, err)
-			continue
-		}
-		if s, err := ssh.NewSignerFromKey(raw); err == nil {
-			d.pushed[string(s.PublicKey().Marshal())] = s.PublicKey()
-		}
-	}
+	return firstErr
 }
 
 // proxy is the agent.Agent served to clients; it always reflects the current key set.
@@ -240,15 +269,22 @@ func (p proxy) Extension(string, []byte) ([]byte, error) {
 	return nil, agent.ErrExtensionUnsupported
 }
 
+// listen binds a unix socket. It removes a stale socket left by a dead
+// process, but refuses to delete anything that is not a socket.
 func listen(path string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
-		c.Close()
-		return nil, fmt.Errorf("socket %s is already served by another process", path)
+	if fi, err := os.Lstat(path); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s exists and is not a socket: refusing to remove it (check agent.socket in the settings)", path)
+		}
+		if c, err := net.DialTimeout("unix", path, time.Second); err == nil {
+			c.Close()
+			return nil, fmt.Errorf("socket %s is already served by another process", path)
+		}
+		os.Remove(path)
 	}
-	os.Remove(path)
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
@@ -256,7 +292,7 @@ func listen(path string) (net.Listener, error) {
 	return l, os.Chmod(path, 0o600)
 }
 
-// Run serves until the process is killed.
+// Run serves until the process is killed or Shutdown is called.
 func (d *Daemon) Run() error {
 	al, err := listen(d.cfg.Agent.Socket)
 	if err != nil {
@@ -267,19 +303,22 @@ func (d *Daemon) Run() error {
 		al.Close()
 		return err
 	}
+	d.mu.Lock()
+	d.lns = []net.Listener{al, cl}
+	d.mu.Unlock()
 	log.Printf("agent socket %s (mode %s)", d.cfg.Agent.Socket, d.cfg.Agent.Mode)
 
 	d.tryAutoUnlock()
 	go d.watch()
+	go d.serveCtl(cl)
 	if d.SyncFunc != nil {
 		go d.syncLoop()
 	}
-	go d.serveCtl(cl)
 
 	for {
 		c, err := al.Accept()
 		if err != nil {
-			return err
+			return nil // closed by Shutdown
 		}
 		go func() {
 			defer c.Close()
@@ -288,8 +327,28 @@ func (d *Daemon) Run() error {
 	}
 }
 
+// Shutdown locks the daemon (removing pushed keys), closes the listeners and
+// removes the sockets. Call it from a signal handler.
+func (d *Daemon) Shutdown() {
+	if err := d.Lock(); err != nil {
+		log.Printf("shutdown: %v", err)
+	}
+	d.mu.Lock()
+	lns := d.lns
+	d.mu.Unlock()
+	for _, l := range lns {
+		l.Close()
+	}
+	os.Remove(d.cfg.Agent.Socket)
+	os.Remove(CtlPath(d.cfg.Agent.Socket))
+}
+
 func (d *Daemon) tryAutoUnlock() {
 	if !d.Locked() {
+		return
+	}
+	stamp := fileStamp(d.cfg.VaultPath)
+	if stamp == "" {
 		return
 	}
 	pass := ""
@@ -304,16 +363,23 @@ func (d *Daemon) tryAutoUnlock() {
 	} else {
 		return
 	}
-	if _, err := os.Stat(d.cfg.VaultPath); err != nil {
-		return
+	attempt := pass + "|" + stamp
+	d.mu.Lock()
+	same := d.lastAuto == attempt
+	d.mu.Unlock()
+	if same {
+		return // already failed with exactly this passphrase and file
 	}
 	if err := d.Unlock(pass); err != nil {
+		d.mu.Lock()
+		d.lastAuto = attempt
+		d.mu.Unlock()
 		log.Printf("auto-unlock failed: %v", err)
 	}
 }
 
-// watch reloads when the vault file changes (Nextcloud sync) and retries
-// the keyring while locked (the keyring may come up after the daemon).
+// watch reloads when the vault file changes (Nextcloud sync, CLI edits) and
+// retries the keyring while locked (the keyring may come up after the daemon).
 func (d *Daemon) watch() {
 	for range time.Tick(2 * time.Second) {
 		d.mu.Lock()
@@ -323,22 +389,32 @@ func (d *Daemon) watch() {
 			d.tryAutoUnlock()
 			continue
 		}
-		if cur := fileStamp(d.cfg.VaultPath); cur != "" && cur != stamp {
-			time.Sleep(300 * time.Millisecond) // let the writer finish
-			if st, err := vault.Open(d.cfg.VaultPath, pass); err != nil {
-				log.Printf("reload: %v", err)
-			} else {
-				d.mu.Lock()
-				d.store = st
-				d.mu.Unlock()
-				_ = d.load()
-			}
+		if cur := fileStamp(d.cfg.VaultPath); cur == "" || cur == stamp {
+			continue
 		}
+		time.Sleep(300 * time.Millisecond) // let the writer finish
+		cur := fileStamp(d.cfg.VaultPath)  // taken before Open: later writes are seen next tick
+		st, err := vault.Open(d.cfg.VaultPath, pass)
+		d.mu.Lock()
+		if d.store == nil || d.pass != pass { // locked or re-unlocked meanwhile
+			d.mu.Unlock()
+			continue
+		}
+		d.stamp = cur // also on failure: do not retry the same bad file every tick
+		if err == nil {
+			d.store = st
+		}
+		d.mu.Unlock()
+		if err != nil {
+			log.Printf("reload: %v", err)
+			continue
+		}
+		_ = d.load()
 	}
 }
 
 // syncLoop runs SyncFunc shortly after unlock and then every SyncInterval.
-// Only state changes of the error text are logged, so a down server is quiet.
+// Only changes of the error text are logged, so a down server is quiet.
 func (d *Daemon) syncLoop() {
 	iv := d.SyncInterval
 	if iv < 10*time.Second {
@@ -363,7 +439,7 @@ func (d *Daemon) runSync() {
 	if st == nil {
 		return
 	}
-	summary, err := d.SyncFunc(st)
+	summary, next, err := d.SyncFunc(st)
 	d.mu.Lock()
 	prev := d.lastSyncErr
 	d.lastSync = time.Now()
@@ -371,8 +447,10 @@ func (d *Daemon) runSync() {
 	if err != nil {
 		d.lastSyncErr = err.Error()
 	}
-	if err == nil && d.store != nil && d.pass == st.Passphrase {
-		d.store = st // adopt the merged, saved document
+	adopted := false
+	if err == nil && next != nil && d.store == st { // nothing replaced it while we synced
+		d.store = next
+		adopted = true
 	}
 	d.mu.Unlock()
 	switch {
@@ -380,6 +458,8 @@ func (d *Daemon) runSync() {
 		log.Printf("termix sync: %v", err)
 	case err == nil && summary != "":
 		log.Printf("termix sync: %s", summary)
+	}
+	if adopted {
 		_ = d.load() // keys and ssh config may have changed
 	}
 }
@@ -419,7 +499,9 @@ func (d *Daemon) serveCtl(l net.Listener) {
 					resp.OK, resp.Error = false, err.Error()
 				}
 			case "lock":
-				d.Lock()
+				if err := d.Lock(); err != nil {
+					resp.OK, resp.Error = false, "locked, but keys may remain in the push target: "+err.Error()
+				}
 			case "reload":
 				if d.Locked() {
 					resp.OK, resp.Error = false, "locked"
