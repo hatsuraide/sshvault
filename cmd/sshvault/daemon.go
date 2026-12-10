@@ -83,8 +83,12 @@ func daemonSync(cfg settings.Settings, st *vault.Store) (string, *vault.Store, e
 	if len(res.Errors) > 0 {
 		return "", next, res.Failed()
 	}
-	if len(res.Actions) == 0 {
-		return "", next, nil
+	switch n := res.Changes(); n {
+	case 0:
+		return "", next, nil // only notes like "keep remote": nothing to log
+	case 1:
+		return "1 change", next, nil
+	default:
+		return fmt.Sprintf("%d changes", n), next, nil
 	}
-	return fmt.Sprintf("%d changes", len(res.Actions)), next, nil
 }

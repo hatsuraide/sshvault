@@ -47,6 +47,27 @@ func (a Action) String() string {
 	return s
 }
 
+// Info reports whether the action only informs (skip, keep, note, warn):
+// nothing is changed on either side.
+func (a Action) Info() bool {
+	switch a.Verb {
+	case "keep remote", "skip", "note", "warn":
+		return true
+	}
+	return false
+}
+
+// Changes counts the actions that change something.
+func (r *Result) Changes() int {
+	n := 0
+	for _, a := range r.Actions {
+		if !a.Info() {
+			n++
+		}
+	}
+	return n
+}
+
 // Failed summarizes the errors: the error itself when there is one,
 // otherwise the count and the first one (nil when nothing failed).
 func (r *Result) Failed() error {

@@ -539,3 +539,17 @@ func TestMassDeletionGuard(t *testing.T) {
 		t.Fatalf("forced: %d hosts left", n)
 	}
 }
+
+// Notes like "keep remote" are reported but are not changes.
+func TestInfoActionsAreNotChanges(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{Account: acctA})
+	d.Delete(d.FindKind(vault.KindHost, "web").ID)
+	r := run(t, d, f, Options{Account: acctA}) // deletion sync off: only "keep remote"
+	if len(r.Actions) != 1 || r.Changes() != 0 || !r.Actions[0].Info() {
+		t.Fatalf("actions %s, changes %d", verbs(r), r.Changes())
+	}
+	if r2 := run(t, d, f, Options{Account: acctA, Prune: true}); r2.Changes() != 1 {
+		t.Fatalf("a remote delete is a change: %s", verbs(r2))
+	}
+}
