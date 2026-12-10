@@ -84,13 +84,56 @@ func fileStamp(p string) string {
 
 // Unlock opens the vault with passphrase and loads its keys.
 func (d *Daemon) Unlock(pass string) error {
-	stamp := fileStamp(d.cfg.VaultPath) // before Open: a write during Open is noticed later
-	st, err := vault.Open(d.cfg.VaultPath, pass)
+	path := d.vaultPath()
+	stamp := fileStamp(path) // before Open: a write during Open is noticed later
+	st, err := vault.Open(path, pass)
 	if err != nil {
 		return err
 	}
 	d.mu.Lock()
+	if d.cfg.VaultPath != path { // moved meanwhile
+		d.mu.Unlock()
+		return fmt.Errorf("the vault was moved; try again")
+	}
 	d.pass, d.store, d.stamp = pass, st, stamp
+	d.mu.Unlock()
+	return d.load()
+}
+
+// vaultPath is the current vault file; Move can change it while running.
+func (d *Daemon) vaultPath() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.cfg.VaultPath
+}
+
+// Move switches the daemon to a vault file at another path (the caller has
+// already written it there). While unlocked, the new file must open with the
+// current passphrase; while locked, only the path changes.
+func (d *Daemon) Move(path string) error {
+	if path == "" {
+		return fmt.Errorf("no path")
+	}
+	d.mu.Lock()
+	pass, locked := d.pass, d.store == nil
+	if locked {
+		d.cfg.VaultPath, d.lastAuto = path, ""
+		d.mu.Unlock()
+		return nil
+	}
+	d.mu.Unlock()
+	stamp := fileStamp(path)
+	st, err := vault.Open(path, pass)
+	if err != nil {
+		return err
+	}
+	d.mu.Lock()
+	if d.store == nil || d.pass != pass { // locked or re-unlocked meanwhile
+		d.cfg.VaultPath, d.lastAuto = path, ""
+		d.mu.Unlock()
+		return nil
+	}
+	d.cfg.VaultPath, d.store, d.stamp = path, st, stamp
 	d.mu.Unlock()
 	return d.load()
 }
@@ -347,7 +390,8 @@ func (d *Daemon) tryAutoUnlock() {
 	if !d.Locked() {
 		return
 	}
-	stamp := fileStamp(d.cfg.VaultPath)
+	path := d.vaultPath()
+	stamp := fileStamp(path)
 	if stamp == "" {
 		return
 	}
@@ -355,7 +399,7 @@ func (d *Daemon) tryAutoUnlock() {
 	if v, ok := os.LookupEnv("SSHVAULT_PASSPHRASE"); ok {
 		pass = v
 	} else if d.cfg.KeyringUnlock {
-		p, err := keyring.Get(d.cfg.VaultPath)
+		p, err := keyring.Get(path)
 		if err != nil {
 			return
 		}
@@ -378,25 +422,25 @@ func (d *Daemon) tryAutoUnlock() {
 	}
 }
 
-// watch reloads when the vault file changes (Nextcloud sync, CLI edits) and
+// watch reloads when the vault file changes (file sync, CLI edits) and
 // retries the keyring while locked (the keyring may come up after the daemon).
 func (d *Daemon) watch() {
 	for range time.Tick(2 * time.Second) {
 		d.mu.Lock()
-		locked, stamp, pass := d.store == nil, d.stamp, d.pass
+		locked, stamp, pass, path := d.store == nil, d.stamp, d.pass, d.cfg.VaultPath
 		d.mu.Unlock()
 		if locked {
 			d.tryAutoUnlock()
 			continue
 		}
-		if cur := fileStamp(d.cfg.VaultPath); cur == "" || cur == stamp {
+		if cur := fileStamp(path); cur == "" || cur == stamp {
 			continue
 		}
 		time.Sleep(300 * time.Millisecond) // let the writer finish
-		cur := fileStamp(d.cfg.VaultPath)  // taken before Open: later writes are seen next tick
-		st, err := vault.Open(d.cfg.VaultPath, pass)
+		cur := fileStamp(path)             // taken before Open: later writes are seen next tick
+		st, err := vault.Open(path, pass)
 		d.mu.Lock()
-		if d.store == nil || d.pass != pass { // locked or re-unlocked meanwhile
+		if d.store == nil || d.pass != pass || d.cfg.VaultPath != path { // locked, re-unlocked or moved meanwhile
 			d.mu.Unlock()
 			continue
 		}
@@ -467,6 +511,7 @@ func (d *Daemon) runSync() {
 type ctlReq struct {
 	Cmd        string `json:"cmd"`
 	Passphrase string `json:"passphrase,omitempty"`
+	Path       string `json:"path,omitempty"`
 }
 type CtlResp struct {
 	OK     bool   `json:"ok"`
@@ -517,11 +562,15 @@ func (d *Daemon) serveCtl(l net.Listener) {
 					default:
 					}
 				}
+			case "move":
+				if err := d.Move(req.Path); err != nil {
+					resp.OK, resp.Error = false, err.Error()
+				}
 			case "status":
 			default:
 				resp.OK, resp.Error = false, "unknown command"
 			}
-			resp.Locked, resp.Keys, resp.Vault = d.Locked(), d.KeyCount(), d.cfg.VaultPath
+			resp.Locked, resp.Keys, resp.Vault = d.Locked(), d.KeyCount(), d.vaultPath()
 			d.mu.Lock()
 			if !d.lastSync.IsZero() {
 				resp.LastSync = d.lastSync.Format(time.RFC3339)
@@ -535,13 +584,22 @@ func (d *Daemon) serveCtl(l net.Listener) {
 
 // Ctl sends one command to a running daemon.
 func Ctl(agentSock, cmd, pass string) (*CtlResp, error) {
+	return ctl(agentSock, ctlReq{Cmd: cmd, Passphrase: pass})
+}
+
+// CtlMove tells a running daemon that the vault now lives at path.
+func CtlMove(agentSock, path string) (*CtlResp, error) {
+	return ctl(agentSock, ctlReq{Cmd: "move", Path: path})
+}
+
+func ctl(agentSock string, req ctlReq) (*CtlResp, error) {
 	c, err := net.DialTimeout("unix", CtlPath(agentSock), 2*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("daemon not running (%v)", err)
 	}
 	defer c.Close()
 	c.SetDeadline(time.Now().Add(30 * time.Second))
-	if err := json.NewEncoder(c).Encode(ctlReq{Cmd: cmd, Passphrase: pass}); err != nil {
+	if err := json.NewEncoder(c).Encode(req); err != nil {
 		return nil, err
 	}
 	var r CtlResp

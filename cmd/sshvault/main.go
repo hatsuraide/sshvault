@@ -47,6 +47,7 @@ Usage: sshvault [command] [args]      (no command: open the interactive TUI)
   sshconfig [--print]       (re)generate ~/.ssh/config.d/sshvault.conf
   termix setup --url U --user N [--api-key] [--direction D] [--interval S]   log in and store the secret in the keyring
   sync [--dry-run] [--prune] [--direction two-way|push|pull]   sync with Termix
+  move-vault <path|dir>     move the vault file (settings, keyring and daemon follow)
   rm <name>                 delete an entry (leaves a tombstone)
   export-key <name>         print a private key to stdout
   unlock                    unlock the daemon (caches passphrase in keyring)

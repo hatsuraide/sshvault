@@ -12,6 +12,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hatsuraide/sshvault/internal/agent"
+	"github.com/hatsuraide/sshvault/internal/app"
 	"github.com/hatsuraide/sshvault/internal/install"
 	"github.com/hatsuraide/sshvault/internal/keyring"
 	"github.com/hatsuraide/sshvault/internal/settings"
@@ -254,6 +255,24 @@ func dispatch(cmd string, args []string) error {
 			cp.SudoBase = ""
 		}
 		return printEntry(&cp)
+
+	case "move-vault":
+		if len(args) != 1 {
+			return fmt.Errorf("usage: move-vault <path|dir>")
+		}
+		s, cfg, err := openVault()
+		if err != nil {
+			return err
+		}
+		next, warn, err := app.MoveVault(s, &cfg, args[0])
+		if err != nil {
+			return err
+		}
+		for _, w := range warn {
+			fmt.Println("warning:", w)
+		}
+		fmt.Println("vault moved to", next.Path)
+		return nil
 
 	case "sudo-password":
 		f := parseFlags(args, "clear")

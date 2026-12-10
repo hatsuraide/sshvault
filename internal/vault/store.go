@@ -86,7 +86,7 @@ func Create(path, passphrase string) (*Store, error) {
 	return s, s.Save()
 }
 
-// Open decrypts the vault at path and merges any Nextcloud-style conflicted
+// Open decrypts the vault at path and merges any sync-conflict
 // copies sitting next to it (merged copies are removed after a successful save).
 func Open(path, passphrase string) (*Store, error) {
 	data, err := os.ReadFile(path)
@@ -155,7 +155,7 @@ func ConflictedCopies(path string) []string {
 
 // Refresh merges the file currently on disk into the in-memory document, so a
 // long operation (Termix sync) does not discard edits made meanwhile (for
-// example a Nextcloud update of the vault file).
+// example a file-sync update of the vault file).
 func (s *Store) Refresh() error {
 	data, err := os.ReadFile(s.Path)
 	if os.IsNotExist(err) {

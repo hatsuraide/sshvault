@@ -130,18 +130,18 @@ func (m *model) openForm(kind string, f *form) {
 // ---------- forms ----------
 
 func createForm() *form {
-	return newForm("Welcome to sshvault — create your vault",
+	return quickForm("Welcome to sshvault — create your vault",
 		"The vault is one encrypted file. Choose a passphrase you will not lose: there is no recovery.",
 		secretField("pass", "Passphrase", "Used to encrypt the vault file."),
 		secretField("pass2", "Repeat passphrase", ""))
 }
 
 func unlockForm() *form {
-	return newForm("Unlock vault", "", secretField("pass", "Passphrase", ""))
+	return quickForm("Unlock vault", "", secretField("pass", "Passphrase", ""))
 }
 
 func termixWizardForm(t settings.Termix) *form {
-	return newForm("Termix sync (optional)", "Leave the URL empty to skip. You can set this up later under Settings.",
+	return quickForm("Termix sync (optional)", "Leave the URL empty to skip. You can set this up later under Settings.",
 		textField("url", "Termix URL", "e.g. https://termix.example.com", t.URL),
 		textField("user", "Username", "", t.Username),
 		secretField("secret", "Password or API key", "Stored in your keyring, never in a file. API keys start with tmx_."))
@@ -187,16 +187,16 @@ func hostForm(m *model, e *vault.Entry) *form {
 		textField("hostname", "Hostname / IP", "Required. Where ssh connects to.", hostname),
 		textField("port", "Port", "Empty = 22", port),
 		textField("user", "User", "Empty = the credential's username", user),
-		choiceField("cred", "Credential", "←/→ picks the key or password used for this host (manage them on the Credentials tab).", pick(creds), orNone(cred)),
+		choiceField("cred", "Credential", "Enter opens the list of keys and passwords (managed on the Credentials tab).", pick(creds), orNone(cred)),
 		textField("folder", "Folder / environment", "Groups hosts; also the Termix folder.", folder),
 		textField("patterns", "Extra Host patterns", "Space separated, e.g. *.lan 10.3.0.*", pats),
-		choiceField("jump", "Jump host", "←/→ picks another host to ProxyJump through.", pick(hosts), orNone(jump)),
+		choiceField("jump", "Jump host", "Enter opens the list of hosts to ProxyJump through.", pick(hosts), orNone(jump)),
 		secretField("sudo", "Sudo password", "Used for sudo on this server; synced to the Termix host, never offered to ssh."+sudoKeep(e)))
 }
 
 func sudoKeep(e *vault.Entry) string {
 	if e != nil && e.SudoPassword != "" {
-		return " Leave empty to keep the current one."
+		return " Empty = keep the current one."
 	}
 	return ""
 }
@@ -215,18 +215,21 @@ func credForm(e *vault.Entry) *form {
 	}
 	title, keep := "Add credential", ""
 	if e != nil {
-		title, keep = "Edit credential", " Leave empty to keep the current one."
+		title, keep = "Edit credential", " Empty = keep."
 	}
-	keyHelp := "Paste the private key here, or type the path of a key file (e.g. ~/.ssh/id_ed25519)." + keep
+	pp := secretField("passphrase", "Key passphrase", "Only if the key is encrypted."+keep).onlyFor("key")
+	if e != nil && e.Passphrase != "" {
+		pp = pp.resettable("remove")
+	}
 	fs := []field{textField("name", "Name", "", name)}
 	if e == nil {
-		fs = append(fs, choiceField("type", "Type", "←/→ switches between a key and a password.", []string{"key", "password"}, "key"))
+		fs = append(fs, choiceField("type", "Type", "Key or password.", []string{"key", "password"}, "key"))
 	}
 	fs = append(fs,
 		textField("user", "Username", "", user),
 		textField("folder", "Folder", "", folder),
-		textField("keyfile", "Private key", keyHelp, "").long().onlyFor("key"),
-		secretField("passphrase", "Key passphrase", "Only if the key is encrypted."+keep).onlyFor("key"),
+		textField("keyfile", "Private key", "Paste the key or a file path (~/.ssh/id_ed25519)."+keep, "").long().onlyFor("key"),
+		pp,
 		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"))
 	f := newForm(title, "", fs...)
 	if e != nil {
@@ -237,13 +240,19 @@ func credForm(e *vault.Entry) *form {
 }
 
 func settingsForm(cfg settings.Settings) *form {
-	return newForm("Settings", "Saved to "+settings.Path(),
-		textField("vaultPath", "Vault file", "Point this into a Nextcloud folder to share the vault between devices.", cfg.VaultPath),
+	return newForm("Settings", "Saved to "+tildify(settings.Path())+". The vault file is moved with m on the Settings tab.",
 		choiceField("agentMode", "Agent mode", "own = sshvault serves its own socket · push = load keys into another agent · both", []string{"own", "push", "both"}, cfg.Agent.Mode),
-		textField("socket", "Agent socket", "This is what SSH_AUTH_SOCK points to.", cfg.Agent.Socket),
-		textField("pushTarget", "Push target socket", "Only for push/both: socket of the agent to load keys into.", cfg.Agent.PushTarget),
+		textField("socket", "Agent socket", "This is what SSH_AUTH_SOCK points to.", tildify(cfg.Agent.Socket)),
+		textField("pushTarget", "Push target socket", "Only for push/both: socket of the agent to load keys into.", tildify(cfg.Agent.PushTarget)),
 		choiceField("keyring", "Unlock via keyring", "Cache the passphrase in your Secret Service keyring so the daemon unlocks at login.", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
-		textField("sshConfig", "ssh config output", "Generated file; include it from ~/.ssh/config.", cfg.SSHConfigPath))
+		textField("sshConfig", "ssh config output", "Generated file; include it from ~/.ssh/config.", tildify(cfg.SSHConfigPath)))
+}
+
+func moveForm(cfg settings.Settings) *form {
+	return quickForm("Move the vault file",
+		"Writes the vault to the new place, then switches settings, keyring and the running daemon over and removes the old file. "+
+			"A folder keeps the file name. If a vault with the same passphrase already exists there, both are merged.",
+		textField("dest", "Move to", "e.g. ~/Sync/sshvault/ or ~/Sync/vault.svlt", tildify(cfg.VaultPath)))
 }
 
 func termixForm(cfg settings.Settings) *form {
@@ -259,7 +268,7 @@ func termixForm(cfg settings.Settings) *form {
 
 func exportForm(name string) *form {
 	home, _ := os.UserHomeDir()
-	return newForm("Export private key: "+name, "Writes the unencrypted private key to a file (mode 600).",
+	return quickForm("Export private key: "+name, "Writes the unencrypted private key to a file (mode 600).",
 		textField("path", "Write to", "", filepath.Join(home, ".ssh", name)))
 }
 
@@ -370,6 +379,14 @@ func (m model) submit() (tea.Model, tea.Cmd) {
 		return m.submitSettings()
 	case "termix":
 		return m.submitTermix()
+	case "move":
+		next, warn, err := app.MoveVault(m.st, &m.cfg, f.get("dest"))
+		if err != nil {
+			return m.fail(err)
+		}
+		m.st, m.form, m.err = next, nil, strings.Join(warn, "; ")
+		m.notice = "vault moved to " + tildify(next.Path)
+		return m, fetchStatus(m.cfg)
 	case "export":
 		e := m.st.Doc.Get(m.editID)
 		path := expand(f.get("path"))
@@ -390,13 +407,7 @@ func (m model) submit() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func expand(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		h, _ := os.UserHomeDir()
-		return filepath.Join(h, p[2:])
-	}
-	return p
-}
+func expand(p string) string { return app.ExpandHome(p) }
 
 func (m model) submitHost() (tea.Model, tea.Cmd) {
 	f, doc := m.form, m.st.Doc
@@ -500,6 +511,16 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 			e.Username, e.Folder = f.get("user"), f.get("folder")
 		} else if e.PrivateKey == "" && e.PublicKey == "" {
 			return m.fail(fmt.Errorf("paste a private key or give the path of a key file"))
+		} else if pp := f.getRaw("passphrase"); pp != "" || f.cleared("passphrase") {
+			if e.PrivateKey != "" {
+				if _, err := vault.PublicFromPrivate([]byte(e.PrivateKey), pp); err != nil {
+					if pp == "" {
+						return m.fail(fmt.Errorf("the key is encrypted and needs its passphrase; type the right one instead of removing it"))
+					}
+					return m.fail(fmt.Errorf("the key does not open with this passphrase"))
+				}
+			}
+			e.Passphrase = pp
 		}
 	}
 	doc.Put(e)
@@ -509,10 +530,10 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	f := m.form
 	c := m.cfg
-	c.VaultPath, c.Agent.Mode, c.Agent.Socket, c.Agent.PushTarget = expand(f.get("vaultPath")), f.get("agentMode"), expand(f.get("socket")), expand(f.get("pushTarget"))
+	c.Agent.Mode, c.Agent.Socket, c.Agent.PushTarget = f.get("agentMode"), expand(f.get("socket")), expand(f.get("pushTarget"))
 	c.KeyringUnlock, c.SSHConfigPath = f.get("keyring") == "yes", expand(f.get("sshConfig"))
-	if c.VaultPath == "" || c.Agent.Socket == "" || c.SSHConfigPath == "" {
-		return m.fail(fmt.Errorf("vault file, agent socket and ssh config path cannot be empty"))
+	if c.Agent.Socket == "" || c.SSHConfigPath == "" {
+		return m.fail(fmt.Errorf("agent socket and ssh config path cannot be empty"))
 	}
 	if err := c.Save(); err != nil {
 		return m.fail(err)
@@ -646,8 +667,11 @@ func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, fetchStatus(m.cfg)
 		}
 	case tabSettings:
-		if k == "enter" || k == "e" {
+		switch k {
+		case "enter", "e":
 			m.openForm("settings", settingsForm(m.cfg))
+		case "m":
+			m.openForm("move", moveForm(m.cfg))
 		}
 	case tabSync:
 		if k == "e" && !m.syncing {
@@ -727,7 +751,7 @@ func (m model) listKey(k string) (tea.Model, tea.Cmd) {
 
 func (m model) View() string {
 	if m.form != nil {
-		body := cBox.Render(m.form.view())
+		body := cBox.Render(m.form.view(m.w))
 		if m.err != "" {
 			body += "\n" + cErr.Render("✗ "+m.err)
 		}
@@ -786,7 +810,7 @@ func (m model) footer() string {
 	case tabStatus:
 		return "u unlock daemon · l lock daemon · " + common
 	case tabSettings:
-		return "enter edit settings · " + common
+		return "enter edit settings · m move vault file · " + common
 	default:
 		return "e edit Termix connection · s sync now · d dry run · " + common
 	}
@@ -800,7 +824,7 @@ func (m model) viewStatus() string {
 		// state is pre-colored; plain is its visible width for padding
 		b.WriteString(" " + pad(name, 24) + " " + state + strings.Repeat(" ", max(1, 14-plain)) + " " + trunc(detail, w) + "\n")
 	}
-	row("Vault", cOK.Render("open"), fmt.Sprintf("%s (%d hosts, %d credentials)", m.cfg.VaultPath, len(d.Live(vault.KindHost)), len(d.Live(vault.KindCredential))), 4)
+	row("Vault", cOK.Render("open"), fmt.Sprintf("%s (%d hosts, %d credentials)", tildify(m.cfg.VaultPath), len(d.Live(vault.KindHost)), len(d.Live(vault.KindCredential))), 4)
 	hint := ""
 	switch {
 	case m.status == nil:
@@ -811,8 +835,8 @@ func (m model) viewStatus() string {
 	default:
 		row("Daemon", cOK.Render("unlocked"), fmt.Sprintf("%d keys served", m.status.Keys), 8)
 	}
-	row("Agent socket", cDim.Render(m.cfg.Agent.Mode), m.cfg.Agent.Socket, len(m.cfg.Agent.Mode))
-	row("ssh config", cDim.Render("generated"), m.cfg.SSHConfigPath, 9)
+	row("Agent socket", cDim.Render(m.cfg.Agent.Mode), tildify(m.cfg.Agent.Socket), len(m.cfg.Agent.Mode))
+	row("ssh config", cDim.Render("generated"), tildify(m.cfg.SSHConfigPath), 9)
 	if m.cfg.KeyringUnlock {
 		row("Keyring", cOK.Render("on"), "passphrase cached, daemon unlocks at login", 2)
 	} else {
@@ -831,7 +855,7 @@ func (m model) viewStatus() string {
 	if m.status != nil {
 		card = append(card, cLabel.Render(pad("daemon", 12))+fmt.Sprintf("%d keys loaded", m.status.Keys))
 		if m.status.LastSync != "" {
-			card = append(card, cLabel.Render(pad("last sync", 12))+m.status.LastSync)
+			card = append(card, cLabel.Render(pad("last sync", 12))+humanTime(m.status.LastSync, time.Now()))
 		}
 		if m.status.SyncErr != "" {
 			card = append(card, cLabel.Render(pad("sync error", 12))+cErr.Render(trunc(m.status.SyncErr, max(20, m.w-20))))
@@ -986,16 +1010,48 @@ func (m model) card(e *vault.Entry) string {
 func (m model) viewSettings() string {
 	c := m.cfg
 	var b strings.Builder
-	row := func(k, v string) { b.WriteString(" " + cLabel.Render(pad(k, 24)) + " " + v + "\n") }
-	row("Vault file", c.VaultPath)
-	row("Agent mode", c.Agent.Mode)
-	row("Agent socket", c.Agent.Socket)
-	if c.Agent.PushTarget != "" {
-		row("Push target", c.Agent.PushTarget)
+	w := max(10, m.w-46)
+	row := func(name, state, detail string, plain int) {
+		b.WriteString(" " + pad(name, 24) + " " + state + strings.Repeat(" ", max(1, 14-plain)) + " " + trunc(detail, w) + "\n")
 	}
-	row("Unlock via keyring", yesNo(c.KeyringUnlock))
-	row("ssh config output", c.SSHConfigPath)
-	b.WriteString("\n" + cHelp.Render("Press enter to edit. Every setting is explained in the form. Termix lives on the Sync tab.") + "\n")
+	if fi, err := os.Stat(c.VaultPath); err == nil {
+		size := humanSize(fi.Size())
+		row("Vault file", cOK.Render(size), tildify(c.VaultPath), len(size))
+	} else {
+		row("Vault file", cErr.Render("missing"), tildify(c.VaultPath), 7)
+	}
+	switch c.Agent.Mode {
+	case "push":
+		row("Agent", cOK.Render("push"), "keys are loaded into "+tildify(c.Agent.PushTarget), 4)
+	case "both":
+		row("Agent", cOK.Render("both"), "serves "+tildify(c.Agent.Socket)+", also loads into "+tildify(c.Agent.PushTarget), 4)
+	default:
+		row("Agent", cOK.Render(c.Agent.Mode), "serves "+tildify(c.Agent.Socket), len(c.Agent.Mode))
+	}
+	if c.KeyringUnlock {
+		row("Keyring unlock", cOK.Render("on"), "the daemon unlocks at login", 2)
+	} else {
+		row("Keyring unlock", cDim.Render("off"), "unlock with u on the Status tab", 3)
+	}
+	switch _, err := os.Stat(c.SSHConfigPath); {
+	case err != nil:
+		row("ssh config", cErr.Render("missing"), tildify(c.SSHConfigPath), 7)
+	case sshConfigIncluded(c.SSHConfigPath):
+		row("ssh config", cOK.Render("included"), tildify(c.SSHConfigPath), 8)
+	default:
+		row("ssh config", cErr.Render("not included"), tildify(c.SSHConfigPath), 12)
+	}
+	card := []string{
+		cLabel.Render(pad("settings", 12)) + tildify(settings.Path()),
+		cLabel.Render(pad("public keys", 12)) + tildify(settings.PubDir()),
+	}
+	if !sshConfigIncluded(c.SSHConfigPath) {
+		card = append(card, cLabel.Render(pad("next step", 12))+"add to ~/.ssh/config: Include "+tildify(c.SSHConfigPath))
+	}
+	if os.Getenv("SSHVAULT_VAULT") != "" || os.Getenv("SSHVAULT_SOCKET") != "" {
+		card = append(card, cLabel.Render(pad("note", 12))+"SSHVAULT_VAULT / SSHVAULT_SOCKET override settings in this shell")
+	}
+	b.WriteString("\n" + cBox.Render(strings.Join(card, "\n")) + "\n")
 	return b.String()
 }
 
@@ -1022,7 +1078,7 @@ func (m model) viewSync() string {
 		return b.String() + cActive.Render("syncing…") + "\n"
 	}
 	if m.syncRes == nil {
-		return b.String() + cDim.Render("Press d for a dry run (shows what would change), s to sync now.") + "\n"
+		return b.String()
 	}
 	if m.syncDry {
 		b.WriteString(cTitle.Render("Dry run — nothing was changed") + "\n")

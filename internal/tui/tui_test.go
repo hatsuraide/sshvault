@@ -138,7 +138,7 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 	}
 	m = send(m, typ("e")) // pick the credential from the list instead of typing its name
 	m.form.idx = 4
-	m = send(m, key(tea.KeyRight), key(tea.KeyCtrlS))
+	m = send(m, key(tea.KeyEnter), key(tea.KeyDown), key(tea.KeyEnter), key(tea.KeyCtrlS))
 	if m.err != "" {
 		t.Fatalf("host: %q", m.err)
 	}
@@ -234,12 +234,15 @@ func TestSettingsSave(t *testing.T) {
 			t.Fatalf("termix field %q belongs on the Sync tab", f.key)
 		}
 	}
-	m = setField(m, "vaultPath", "")
+	if m.form.field("vaultPath") != nil {
+		t.Fatal("the vault path is changed by moving the vault, not in the form")
+	}
+	m = setField(m, "socket", "")
 	m = send(m, key(tea.KeyCtrlS))
 	if m.err == "" || m.form == nil {
-		t.Fatal("empty vault path accepted")
+		t.Fatal("empty socket accepted")
 	}
-	m = setField(m, "vaultPath", cfg.VaultPath)
+	m = setField(m, "socket", cfg.Agent.Socket)
 	m = setField(m, "agentMode", "both")
 	m = send(m, key(tea.KeyCtrlS))
 	if m.err != "" || m.form != nil {
@@ -289,13 +292,13 @@ func TestCredentialFormShowsOnlyRelevantFields(t *testing.T) {
 	m, _ := unlocked(t)
 	m.tab = tabCreds
 	m = send(m, typ("a"))
-	v := m.form.view()
+	v := m.form.view(m.w)
 	if !strings.Contains(v, "Private key") || strings.Contains(v, "Password") || strings.Contains(v, "only for") {
 		t.Fatalf("key type view wrong:\n%s", v)
 	}
 	m.form.idx = 1 // Type
-	m = send(m, key(tea.KeyRight))
-	v = m.form.view()
+	m = send(m, key(tea.KeyEnter), key(tea.KeyDown), key(tea.KeyEnter))
+	v = m.form.view(m.w)
 	if !strings.Contains(v, "Password") || strings.Contains(v, "Private key") || strings.Contains(v, "passphrase") {
 		t.Fatalf("password type view wrong:\n%s", v)
 	}
@@ -303,7 +306,7 @@ func TestCredentialFormShowsOnlyRelevantFields(t *testing.T) {
 	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x"})
 	m.form = nil
 	m = send(m, typ("e"))
-	v = m.form.view()
+	v = m.form.view(m.w)
 	if strings.Contains(v, "Type") || strings.Contains(v, "Password") {
 		t.Fatalf("edit view wrong:\n%s", v)
 	}
@@ -324,7 +327,7 @@ func TestPastedPrivateKey(t *testing.T) {
 	m = setField(m, "name", "pasted")
 	// a terminal paste arrives as one chunk and the input flattens line breaks to spaces
 	m = setField(m, "keyfile", strings.ReplaceAll(strings.TrimSpace(string(raw)), "\n", " "))
-	if v := m.form.view(); strings.Contains(v, "BEGIN") {
+	if v := m.form.view(m.w); strings.Contains(v, "BEGIN") {
 		t.Fatalf("pasted key must be summarized, not dumped:\n%s", v)
 	}
 	m = send(m, key(tea.KeyCtrlS))
@@ -429,12 +432,12 @@ func TestSudoPasswordBelongsToTheHost(t *testing.T) {
 	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c"})
 	m.tab = tabCreds
 	m = send(m, typ("e"))
-	if v := m.form.view(); strings.Contains(v, "Sudo") || strings.Contains(v, "\nPassword") {
+	if v := m.form.view(m.w); strings.Contains(v, "Sudo") || strings.Contains(v, "\nPassword") {
 		t.Fatalf("a key credential offers neither sudo nor login password:\n%s", v)
 	}
 	m = send(m, key(tea.KeyEsc), typ("2"), typ("e"))
-	if !strings.Contains(m.form.view(), "Sudo password") {
-		t.Fatalf("host form lacks the sudo password:\n%s", m.form.view())
+	if !strings.Contains(m.form.view(m.w), "Sudo password") {
+		t.Fatalf("host form lacks the sudo password:\n%s", m.form.view(m.w))
 	}
 	m = setField(m, "sudo", "new-sudo")
 	m = send(m, key(tea.KeyCtrlS))

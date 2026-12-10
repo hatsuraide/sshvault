@@ -164,7 +164,7 @@ func TestPushModeCleansUp(t *testing.T) {
 	}
 }
 
-// A vault edited by another process (CLI, Nextcloud) is picked up, also when
+// A vault edited by another process (CLI, file sync) is picked up, also when
 // the edit happens right after the daemon last loaded.
 func TestReloadsExternalEdits(t *testing.T) {
 	dir, p, _ := mkVault(t)
@@ -212,5 +212,54 @@ func TestAutoUnlockBacksOff(t *testing.T) {
 	}
 	if time.Since(start) > 500*time.Millisecond {
 		t.Fatal("repeated failed attempts are not skipped")
+	}
+}
+
+// Moving the vault switches a running daemon over without a restart: it keeps
+// serving the keys and watches the new file from then on.
+func TestMoveSwitchesToNewFile(t *testing.T) {
+	dir, p, st := mkVault(t)
+	d := New(cfgFor(dir, p, "own", ""))
+	if err := d.Unlock("pw"); err != nil {
+		t.Fatal(err)
+	}
+	go d.watch()
+	np := filepath.Join(dir, "moved", "v.svlt")
+	moved := &vault.Store{Path: np, Passphrase: "pw", Doc: st.Doc.Clone()}
+	if err := moved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Move(np); err != nil {
+		t.Fatal(err)
+	}
+	os.Remove(p)
+	if d.vaultPath() != np || d.KeyCount() != 1 || d.Locked() {
+		t.Fatalf("after move: path %s, %d keys, locked %v", d.vaultPath(), d.KeyCount(), d.Locked())
+	}
+	if _, err := moved.Doc.UpsertKey("k2", genKeyFile(t, dir, "k2"), "", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := moved.Save(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(8 * time.Second)
+	for d.KeyCount() != 2 && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
+	if d.KeyCount() != 2 {
+		t.Fatal("edits of the new file are not picked up")
+	}
+	// a file that does not open with the passphrase is refused, the old path stays
+	bad := filepath.Join(dir, "bad.svlt")
+	if _, err := vault.Create(bad, "other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Move(bad); err == nil || d.vaultPath() != np {
+		t.Fatal("move to a vault with another passphrase must fail")
+	}
+	// while locked only the path changes
+	d.Lock()
+	if err := d.Move(p); err != nil || d.vaultPath() != p {
+		t.Fatal("locked move must just switch the path")
 	}
 }

@@ -4,7 +4,7 @@ One small Go binary that keeps your SSH keys, passwords and hosts in **one encry
 serves them to `ssh` as an **ssh-agent**, writes the matching **`~/.ssh/config`**, and syncs
 with a [Termix](https://github.com/Termix-SSH/Termix) server.
 
-- **Credential vault**: private keys and passwords in a single [age](https://age-encryption.org)-encrypted file (passphrase, scrypt). Copy it to another device or put it in a Nextcloud folder: edits made on two devices are merged entry by entry (newest wins).
+- **Credential vault**: private keys and passwords in a single [age](https://age-encryption.org)-encrypted file (passphrase, scrypt). Copy it to another device or keep it in a synced folder: edits made on two devices are merged entry by entry (newest wins).
 - **Agent**: sshvault runs its own `ssh-agent` socket from the vault (or pushes keys into an agent you already run). Plain `ssh`, `git`, and AI agents just use `SSH_AUTH_SOCK`.
 - **Hosts and key selection**: hosts, ports, users, jump hosts and which key belongs to which host (or pattern like `*.lan`). The generated config uses `IdentityFile <pubkey>` + `IdentitiesOnly yes`, so ssh offers only the right key.
 - **Readable/exportable keys**: `sshvault export-key NAME` (or `x` in the TUI) writes the plain private key back out.
@@ -58,6 +58,7 @@ Import what you already have: `sshvault import keys <file|dir>`, `sshvault impor
 | `list [hosts\|credentials]`, `show NAME [--secrets]` | inspect |
 | `add-key`, `add-password`, `add-host`, `rm` | edit (same name = update) |
 | `sudo-password <host> [--clear]` | set the host's sudo password (prompted). Like in Termix it belongs to the host. Never offered to ssh; synced two-way with the Termix host's `sudoPassword`. An empty local value never clears the one on Termix. |
+| `move-vault <path\|dir>` | move the vault file, e.g. into a synced folder. The settings, the keyring entry and the running daemon switch over, then the old file is removed. A path ending in `/` is a folder (created if needed). If a vault with the same passphrase is already there, both are merged. |
 | `export-key NAME` | print a private key |
 | `import keys\|ssh-config\|envs` | bring in existing setups |
 | `sshconfig [--print]` | (re)generate the ssh config |
@@ -72,7 +73,7 @@ The passphrase is prompted or read from `$SSHVAULT_PASSPHRASE` (the daemon also 
 
 | Key | Meaning |
 |---|---|
-| `vaultPath` | the vault file (default `~/.local/share/sshvault/vault.svlt`); point it into a Nextcloud folder to share it |
+| `vaultPath` | the vault file (default `~/.local/share/sshvault/vault.svlt`). Change it with `move-vault` or `m` on the TUI's Settings tab, which move the file while the daemon keeps running |
 | `agent.mode` | `own` (default), `push` (load keys into `agent.pushTarget`) or `both` |
 | `agent.socket` | the socket `SSH_AUTH_SOCK` points to |
 | `keyringUnlock` | cache the passphrase in the Secret Service keyring so the daemon unlocks at login |
