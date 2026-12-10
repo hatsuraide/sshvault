@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/charmbracelet/bubbles/textinput"
@@ -14,7 +15,15 @@ type field struct {
 	in               textinput.Model
 	choices          []string
 	ci               int
+	when             string // show only when the form's type equals this ("" = always)
+	summarize        bool   // long values render as "N characters" instead of their tail
 }
+
+// onlyFor marks a field as relevant for one credential type only.
+func (f field) onlyFor(typ string) field { f.when = typ; return f }
+
+// long marks a field whose value is usually a big pasted blob (a private key).
+func (f field) long() field { f.summarize = true; return f }
 
 func textField(key, label, help, val string) field {
 	in := textinput.New()
@@ -76,11 +85,54 @@ type form struct {
 	title, intro string
 	fields       []field
 	idx          int
+	fixedType    string // type of an entry being edited (no Type field then)
+}
+
+// typ is the credential type that decides which fields are shown.
+func (f *form) typ() string {
+	for _, fl := range f.fields {
+		if fl.key == "type" {
+			return fl.value()
+		}
+	}
+	return f.fixedType
+}
+
+func (f *form) visible(i int) bool {
+	w := f.fields[i].when
+	return w == "" || w == f.typ()
+}
+
+// step moves the focus to the next visible field in direction d (+1/-1).
+func (f *form) step(d int) {
+	if d == 0 && f.visible(f.idx) {
+		f.focus()
+		return
+	}
+	if d == 0 {
+		d = 1
+	}
+	for range f.fields {
+		f.idx = (f.idx + d + len(f.fields)) % len(f.fields)
+		if f.visible(f.idx) {
+			break
+		}
+	}
+	f.focus()
+}
+
+func (f *form) lastVisible() int {
+	for i := len(f.fields) - 1; i >= 0; i-- {
+		if f.visible(i) {
+			return i
+		}
+	}
+	return 0
 }
 
 func newForm(title, intro string, fields ...field) *form {
 	f := &form{title: title, intro: intro, fields: fields}
-	f.focus()
+	f.step(0)
 	return f
 }
 
@@ -123,19 +175,16 @@ func (f *form) handle(msg tea.KeyMsg) (formResult, tea.Cmd) {
 	case "ctrl+s":
 		return formSubmit, nil
 	case "tab", "down":
-		f.idx = (f.idx + 1) % len(f.fields)
-		f.focus()
+		f.step(1)
 		return formNone, nil
 	case "shift+tab", "up":
-		f.idx = (f.idx - 1 + len(f.fields)) % len(f.fields)
-		f.focus()
+		f.step(-1)
 		return formNone, nil
 	case "enter":
-		if f.idx == len(f.fields)-1 {
+		if f.idx == f.lastVisible() {
 			return formSubmit, nil
 		}
-		f.idx++
-		f.focus()
+		f.step(1)
 		return formNone, nil
 	case "left", "right", " ":
 		if cur.choices != nil {
@@ -144,6 +193,7 @@ func (f *form) handle(msg tea.KeyMsg) (formResult, tea.Cmd) {
 				d = -1
 			}
 			cur.ci = (cur.ci + d + len(cur.choices)) % len(cur.choices)
+			f.step(0) // a type change shows other fields; keep focus on a visible one
 			return formNone, nil
 		}
 	}
@@ -175,6 +225,9 @@ func (f *form) view() string {
 	}
 	b.WriteString("\n")
 	for i, fl := range f.fields {
+		if !f.visible(i) {
+			continue
+		}
 		lab := cLabel.Render(pad(fl.label, 24))
 		if i == f.idx {
 			lab = cActive.Render(pad(fl.label, 24))
@@ -185,6 +238,8 @@ func (f *form) view() string {
 			if i == f.idx {
 				val = cActive.Render(val)
 			}
+		} else if n := len([]rune(fl.in.Value())); fl.summarize && n > 50 {
+			val = cOK.Render(fmt.Sprintf("‹ %d characters entered ›", n)) + cDim.Render("  ctrl+u clears")
 		} else {
 			val = fl.in.View()
 		}

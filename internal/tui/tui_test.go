@@ -80,10 +80,6 @@ func TestWizardCreatesVault(t *testing.T) {
 		t.Fatalf("want termix step, got %q (err %q)", m.formKind, m.err)
 	}
 	m = send(m, key(tea.KeyCtrlS)) // skip termix (empty URL)
-	if m.formKind != "wiz-import" {
-		t.Fatalf("want import step, got %q (err %q)", m.formKind, m.err)
-	}
-	m = send(m, key(tea.KeyRight), key(tea.KeyCtrlS)) // choose "no"
 	if m.mode != modeMain || m.form != nil {
 		t.Fatalf("wizard should end in main (err %q)", m.err)
 	}
@@ -126,7 +122,7 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 		t.Fatal("expected credentials tab")
 	}
 	m = send(m, typ("a"))
-	m = fill(m, "deploy", "", "root", "prod", keyfile, "", "")
+	m = fill(m, "deploy", "", "root", "prod", keyfile, "")
 	if m.err != "" || m.form != nil {
 		t.Fatalf("credential: %q", m.err)
 	}
@@ -136,7 +132,13 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 	}
 
 	m = send(m, typ("2"), typ("a"))
-	m = fill(m, "web", "10.0.0.5", "2222", "", "deploy", "prod", "", "")
+	m = fill(m, "web", "10.0.0.5", "2222", "")
+	if m.err != "" {
+		t.Fatalf("host: %q", m.err)
+	}
+	m = send(m, typ("e")) // pick the credential from the list instead of typing its name
+	m.form.idx = 4
+	m = send(m, key(tea.KeyRight), key(tea.KeyCtrlS))
 	if m.err != "" {
 		t.Fatalf("host: %q", m.err)
 	}
@@ -203,53 +205,180 @@ func TestExportKeyModes(t *testing.T) {
 	}
 }
 
-func TestSettingsSaveAndValidate(t *testing.T) {
+func setField(m model, k, v string) model {
+	for i := range m.form.fields {
+		if m.form.fields[i].key == k {
+			if m.form.fields[i].choices != nil {
+				for j, c := range m.form.fields[i].choices {
+					if c == v {
+						m.form.fields[i].ci = j
+					}
+				}
+			} else {
+				m.form.fields[i].in.SetValue(v)
+			}
+		}
+	}
+	return m
+}
+
+func TestSettingsSave(t *testing.T) {
 	m, cfg := unlocked(t)
 	m.tab = tabSettings
 	m = send(m, key(tea.KeyEnter))
 	if m.formKind != "settings" {
 		t.Fatal("settings form not opened")
 	}
-	set := func(m model, k, v string) model {
-		for i := range m.form.fields {
-			if m.form.fields[i].key == k {
-				if m.form.fields[i].choices != nil {
-					for j, c := range m.form.fields[i].choices {
-						if c == v {
-							m.form.fields[i].ci = j
-						}
-					}
-				} else {
-					m.form.fields[i].in.SetValue(v)
-				}
-			}
+	for _, f := range m.form.fields {
+		if strings.HasPrefix(f.key, "t") && f.key != "" && strings.HasPrefix(f.label, "Termix") {
+			t.Fatalf("termix field %q belongs on the Sync tab", f.key)
 		}
-		return m
 	}
-	m = set(m, "tInterval", "3")
+	m = setField(m, "vaultPath", "")
 	m = send(m, key(tea.KeyCtrlS))
-	if !strings.Contains(m.err, "interval") || m.form == nil {
-		t.Fatalf("bad interval accepted: %q", m.err)
+	if m.err == "" || m.form == nil {
+		t.Fatal("empty vault path accepted")
 	}
-	m = set(m, "tInterval", "60")
-	m = set(m, "tEnabled", "yes") // enabled without URL/user must fail
-	m = send(m, key(tea.KeyCtrlS))
-	if !strings.Contains(m.err, "URL") {
-		t.Fatalf("enabled termix without url accepted: %q", m.err)
-	}
-	m = set(m, "tEnabled", "no")
-	m = set(m, "agentMode", "both")
-	m = set(m, "tDir", "pull")
+	m = setField(m, "vaultPath", cfg.VaultPath)
+	m = setField(m, "agentMode", "both")
 	m = send(m, key(tea.KeyCtrlS))
 	if m.err != "" || m.form != nil {
 		t.Fatalf("save failed: %q", m.err)
 	}
 	b, err := os.ReadFile(settings.Path())
-	if err != nil || !strings.Contains(string(b), `"mode": "both"`) || !strings.Contains(string(b), `"direction": "pull"`) || !strings.Contains(string(b), `"intervalSeconds": 60`) {
+	if err != nil || !strings.Contains(string(b), `"mode": "both"`) {
 		t.Fatalf("settings.json: %v\n%s", err, b)
 	}
-	if m.cfg.Agent.Mode != "both" || cfg.VaultPath != m.cfg.VaultPath {
-		t.Fatal("in-memory config not updated")
+}
+
+func TestTermixConnectionEditedOnSyncTab(t *testing.T) {
+	m, _ := unlocked(t)
+	m.tab = tabSync
+	m = send(m, typ("e"))
+	if m.formKind != "termix" {
+		t.Fatal("e on the Sync tab must open the Termix form")
+	}
+	m = setField(m, "tInterval", "3")
+	m = send(m, key(tea.KeyCtrlS))
+	if !strings.Contains(m.err, "interval") || m.form == nil {
+		t.Fatalf("bad interval accepted: %q", m.err)
+	}
+	m = setField(m, "tInterval", "60")
+	m = setField(m, "tEnabled", "yes")
+	m = send(m, key(tea.KeyCtrlS))
+	if !strings.Contains(m.err, "URL") {
+		t.Fatalf("enabled without url accepted: %q", m.err)
+	}
+	m = setField(m, "tEnabled", "no")
+	m = setField(m, "tURL", "https://termix.example.com/")
+	m = setField(m, "tUser", "alice")
+	m = setField(m, "tDir", "pull")
+	m = send(m, key(tea.KeyCtrlS))
+	if m.err != "" || m.form != nil {
+		t.Fatalf("save failed: %q", m.err)
+	}
+	b, _ := os.ReadFile(settings.Path())
+	for _, w := range []string{`"url": "https://termix.example.com"`, `"username": "alice"`, `"direction": "pull"`, `"intervalSeconds": 60`} {
+		if !strings.Contains(string(b), w) {
+			t.Fatalf("missing %s in\n%s", w, b)
+		}
+	}
+}
+
+func TestCredentialFormShowsOnlyRelevantFields(t *testing.T) {
+	m, _ := unlocked(t)
+	m.tab = tabCreds
+	m = send(m, typ("a"))
+	v := m.form.view()
+	if !strings.Contains(v, "Private key") || strings.Contains(v, "Password") || strings.Contains(v, "only for") {
+		t.Fatalf("key type view wrong:\n%s", v)
+	}
+	m.form.idx = 1 // Type
+	m = send(m, key(tea.KeyRight))
+	v = m.form.view()
+	if !strings.Contains(v, "Password") || strings.Contains(v, "Private key") || strings.Contains(v, "passphrase") {
+		t.Fatalf("password type view wrong:\n%s", v)
+	}
+	// editing never offers the other type's fields
+	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x"})
+	m.form = nil
+	m = send(m, typ("e"))
+	v = m.form.view()
+	if strings.Contains(v, "Type") || strings.Contains(v, "Password") {
+		t.Fatalf("edit view wrong:\n%s", v)
+	}
+}
+
+func TestPastedPrivateKey(t *testing.T) {
+	if _, err := exec.LookPath("ssh-keygen"); err != nil {
+		t.Skip("no ssh-keygen")
+	}
+	kf := filepath.Join(t.TempDir(), "id")
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", kf).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	raw, _ := os.ReadFile(kf)
+	m, _ := unlocked(t)
+	m.tab = tabCreds
+	m = send(m, typ("a"))
+	m = setField(m, "name", "pasted")
+	// a terminal paste arrives as one chunk and the input flattens line breaks to spaces
+	m = setField(m, "keyfile", strings.ReplaceAll(strings.TrimSpace(string(raw)), "\n", " "))
+	if v := m.form.view(); strings.Contains(v, "BEGIN") {
+		t.Fatalf("pasted key must be summarized, not dumped:\n%s", v)
+	}
+	m = send(m, key(tea.KeyCtrlS))
+	if m.err != "" {
+		t.Fatalf("paste rejected: %q", m.err)
+	}
+	c := m.st.Doc.FindKind(vault.KindCredential, "pasted")
+	if c == nil || c.PublicKey == "" || strings.TrimSpace(c.PrivateKey) != strings.TrimSpace(string(raw)) {
+		t.Fatalf("pasted key not stored faithfully: %+v", c)
+	}
+}
+
+func TestHostNeedsHostnameAndSelectsCredential(t *testing.T) {
+	m, _ := unlocked(t)
+	m.st.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "alpha", CredType: vault.CredPassword, Password: "x"})
+	m.st.Doc.Put(&vault.Entry{ID: "j1", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
+	m.tab = tabHosts
+	m = send(m, typ("a"))
+	for _, f := range m.form.fields {
+		if f.key == "cred" || f.key == "jump" {
+			if f.choices == nil || f.choices[0] != none {
+				t.Fatalf("%s must be a selector with %q first: %v", f.key, none, f.choices)
+			}
+		}
+	}
+	m = setField(m, "name", "web")
+	m = send(m, key(tea.KeyCtrlS))
+	if !strings.Contains(m.err, "hostname") {
+		t.Fatalf("empty hostname accepted: %q", m.err)
+	}
+	m = setField(m, "hostname", "web.example.com")
+	m = setField(m, "cred", "alpha")
+	m = setField(m, "jump", "bastion")
+	m = send(m, key(tea.KeyCtrlS))
+	h := m.st.Doc.FindKind(vault.KindHost, "web")
+	if m.err != "" || h == nil || h.CredentialID != "c1" || h.JumpHost != "j1" {
+		t.Fatalf("host: err=%q %+v", m.err, h)
+	}
+}
+
+func TestRevealedKeyKeepsListVisible(t *testing.T) {
+	m, _ := unlocked(t)
+	key := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + strings.Repeat(strings.Repeat("A", 70)+"\n", 40) + "-----END OPENSSH PRIVATE KEY-----\n"
+	m.st.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "first", CredType: vault.CredKey, PrivateKey: key})
+	m.st.Doc.Put(&vault.Entry{ID: "c2", Kind: vault.KindCredential, Name: "second", CredType: vault.CredKey, PrivateKey: key})
+	m = send(m, tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.tab = tabCreds
+	m = send(m, typ("v"))
+	v := m.View()
+	if !strings.Contains(v, "first") || !strings.Contains(v, "second") || !strings.Contains(v, "BEGIN OPENSSH") || !strings.Contains(v, "END OPENSSH") {
+		t.Fatalf("list or key ends missing:\n%s", v)
+	}
+	if n := strings.Count(v, "\n"); n > 30 {
+		t.Fatalf("view is %d lines, taller than the 30-line screen", n)
 	}
 }
 
