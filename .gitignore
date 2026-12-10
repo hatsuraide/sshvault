@@ -1,0 +1,6 @@
+/sshvault
+/sshvault-*
+/dist/
+*.svlt
+*.test
+.env

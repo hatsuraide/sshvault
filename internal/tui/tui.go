@@ -1,0 +1,910 @@
+// Package tui is the Bubble Tea interface for sshvault: status, hosts,
+// credentials, settings and sync. It is a thin layer over the same packages
+// the CLI uses, so everything it does can also be done with arguments.
+package tui
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/google/uuid"
+	"github.com/hatsuraide/sshvault/internal/agent"
+	"github.com/hatsuraide/sshvault/internal/app"
+	"github.com/hatsuraide/sshvault/internal/importer"
+	"github.com/hatsuraide/sshvault/internal/settings"
+	"github.com/hatsuraide/sshvault/internal/termix"
+	"github.com/hatsuraide/sshvault/internal/vault"
+)
+
+type tab int
+
+const (
+	tabStatus tab = iota
+	tabHosts
+	tabCreds
+	tabSettings
+	tabSync
+)
+
+var tabNames = []string{"Status", "Hosts", "Credentials", "Settings", "Sync"}
+
+type mode int
+
+const (
+	modeLocked mode = iota // needs the passphrase or a first-run wizard (form is set)
+	modeMain
+)
+
+type model struct {
+	cfg  settings.Settings
+	st   *vault.Store
+	mode mode
+	tab  tab
+	w, h int
+
+	form     *form
+	formKind string
+	editID   string
+	wizard   bool
+
+	cursor    [2]int // hosts, credentials
+	filter    string
+	filtering bool
+	reveal    bool
+	confirm   string // pending delete: entry ID
+	notice    string
+	err       string
+
+	status    *agent.CtlResp
+	statusErr string
+
+	syncing bool
+	syncRes *termix.Result
+	syncDry bool
+}
+
+type tickMsg time.Time
+type statusMsg struct {
+	r   *agent.CtlResp
+	err error
+}
+type syncDoneMsg struct {
+	res *termix.Result
+	err error
+	dry bool
+}
+
+func newModel(cfg settings.Settings, st *vault.Store) model {
+	m := model{cfg: cfg, st: st, w: 100, h: 30}
+	switch {
+	case st != nil:
+		m.mode = modeMain
+	default:
+		m.mode = modeLocked
+		if _, err := os.Stat(cfg.VaultPath); err != nil {
+			m.wizard = true
+			m.openForm("create", createForm())
+		} else {
+			m.openForm("unlock", unlockForm())
+		}
+	}
+	return m
+}
+
+// Run starts the TUI. It first tries the stored passphrase (keyring/env).
+func Run(cfg settings.Settings) error {
+	var st *vault.Store
+	if _, err := os.Stat(cfg.VaultPath); err == nil {
+		if pw := app.StoredPassphrase(cfg); pw != "" {
+			st, _ = vault.Open(cfg.VaultPath, pw)
+		}
+	}
+	_, err := tea.NewProgram(newModel(cfg, st), tea.WithAltScreen()).Run()
+	return err
+}
+
+func (m model) Init() tea.Cmd { return tea.Batch(fetchStatus(m.cfg), tick()) }
+
+func tick() tea.Cmd {
+	return tea.Tick(3*time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+func fetchStatus(cfg settings.Settings) tea.Cmd {
+	return func() tea.Msg {
+		r, err := agent.Ctl(cfg.Agent.Socket, "status", "")
+		return statusMsg{r, err}
+	}
+}
+
+func (m *model) openForm(kind string, f *form) {
+	m.form, m.formKind, m.err, m.notice = f, kind, "", ""
+}
+
+// ---------- forms ----------
+
+func createForm() *form {
+	return newForm("Welcome to sshvault — create your vault",
+		"The vault is one encrypted file. Choose a passphrase you will not lose: there is no recovery.",
+		secretField("pass", "Passphrase", "Used to encrypt the vault file."),
+		secretField("pass2", "Repeat passphrase", ""))
+}
+
+func unlockForm() *form {
+	return newForm("Unlock vault", "", secretField("pass", "Passphrase", ""))
+}
+
+func termixWizardForm(t settings.Termix) *form {
+	return newForm("Termix sync (optional)", "Leave the URL empty to skip. You can set this up later under Settings.",
+		textField("url", "Termix URL", "e.g. https://termix.example.com", t.URL),
+		textField("user", "Username", "", t.Username),
+		secretField("secret", "Password or API key", "Stored in your keyring, never in a file. API keys start with tmx_."))
+}
+
+func importWizardForm() *form {
+	return newForm("Import existing SSH setup?", "Reads ~/.ssh/config (and config.d) and the keys it points to. Nothing is changed or deleted there.",
+		choiceField("import", "Import now", "", []string{"yes", "no"}, "yes"))
+}
+
+func hostForm(m *model, e *vault.Entry) *form {
+	var name, hostname, port, user, cred, folder, pats, jump string
+	if e != nil {
+		name, hostname, user, folder = e.Name, e.Hostname, e.User, e.Folder
+		if e.Port != 0 {
+			port = strconv.Itoa(e.Port)
+		}
+		pats = strings.Join(e.Patterns, " ")
+		if c := m.st.Doc.Get(e.CredentialID); c != nil && !c.Deleted {
+			cred = c.Name
+		}
+		if j := m.st.Doc.Get(e.JumpHost); j != nil && !j.Deleted {
+			jump = j.Name
+		}
+	}
+	title := "Add host"
+	if e != nil {
+		title = "Edit host"
+	}
+	return newForm(title, "",
+		textField("name", "Name", "Alias you type: ssh <name>", name),
+		textField("hostname", "Hostname / IP", "Leave empty for a pattern-only entry (ssh config only).", hostname),
+		textField("port", "Port", "Empty = 22", port),
+		textField("user", "User", "Empty = the credential's username", user),
+		textField("cred", "Credential", "Name of a credential (see Credentials tab). Selects the key for this host.", cred),
+		textField("folder", "Folder / environment", "Groups hosts; also the Termix folder.", folder),
+		textField("patterns", "Extra Host patterns", "Space separated, e.g. *.lan 10.3.0.*", pats),
+		textField("jump", "Jump host", "Name of another host to ProxyJump through.", jump))
+}
+
+func credForm(e *vault.Entry) *form {
+	var name, typ, user, folder = "", "key", "", ""
+	if e != nil {
+		name, user, folder = e.Name, e.Username, e.Folder
+		typ = string(e.CredType)
+	}
+	title := "Add credential"
+	keep := ""
+	if e != nil {
+		title, keep = "Edit credential", " Leave empty to keep the current one."
+	}
+	return newForm(title, "",
+		textField("name", "Name", "", name),
+		choiceField("type", "Type", "", []string{"key", "password"}, typ),
+		textField("user", "Username", "", user),
+		textField("folder", "Folder", "", folder),
+		textField("keyfile", "Private key file", "Path to import from (type=key)."+keep, ""),
+		secretField("passphrase", "Key passphrase", "Only if the key file is encrypted."+keep),
+		secretField("password", "Password", "Only for type=password."+keep))
+}
+
+func settingsForm(cfg settings.Settings) *form {
+	return newForm("Settings", "Saved to "+settings.Path(),
+		textField("vaultPath", "Vault file", "Point this into a Nextcloud folder to share the vault between devices.", cfg.VaultPath),
+		choiceField("agentMode", "Agent mode", "own = sshvault serves its own socket · push = load keys into another agent · both", []string{"own", "push", "both"}, cfg.Agent.Mode),
+		textField("socket", "Agent socket", "This is what SSH_AUTH_SOCK points to.", cfg.Agent.Socket),
+		textField("pushTarget", "Push target socket", "Only for push/both: socket of the agent to load keys into.", cfg.Agent.PushTarget),
+		choiceField("keyring", "Unlock via keyring", "Cache the passphrase in your Secret Service keyring so the daemon unlocks at login.", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
+		textField("sshConfig", "ssh config output", "Generated file; include it from ~/.ssh/config.", cfg.SSHConfigPath),
+		choiceField("tEnabled", "Termix sync", "", []string{"yes", "no"}, yesNo(cfg.Termix.Enabled)),
+		textField("tURL", "Termix URL", "", cfg.Termix.URL),
+		textField("tUser", "Termix username", "", cfg.Termix.Username),
+		choiceField("tDir", "Sync direction", "two-way merges both sides · push: vault → Termix · pull: Termix → vault", []string{"two-way", "push", "pull"}, cfg.Termix.Direction),
+		textField("tInterval", "Sync interval (s)", "How often the daemon syncs. Minimum 10.", strconv.Itoa(cfg.Termix.IntervalSeconds)),
+		secretField("tSecret", "Termix password / API key", "Verified, then stored in the keyring. Leave empty to keep the current one."))
+}
+
+func exportForm(name string) *form {
+	home, _ := os.UserHomeDir()
+	return newForm("Export private key: "+name, "Writes the unencrypted private key to a file (mode 600).",
+		textField("path", "Write to", "", filepath.Join(home, ".ssh", name)))
+}
+
+// ---------- update ----------
+
+func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.w, m.h = msg.Width, msg.Height
+	case tickMsg:
+		return m, tea.Batch(fetchStatus(m.cfg), tick())
+	case statusMsg:
+		m.status, m.statusErr = msg.r, ""
+		if msg.err != nil {
+			m.status, m.statusErr = nil, msg.err.Error()
+		}
+	case syncDoneMsg:
+		m.syncing, m.syncRes, m.syncDry = false, msg.res, msg.dry
+		if msg.err != nil {
+			m.err = msg.err.Error()
+		} else if msg.res != nil && len(msg.res.Errors) > 0 {
+			m.err = fmt.Sprintf("%d operations failed: %v", len(msg.res.Errors), msg.res.Errors[0])
+		} else {
+			m.notice = "sync finished"
+		}
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			return m, tea.Quit
+		}
+		if m.form != nil {
+			res, cmd := m.form.handle(msg)
+			switch res {
+			case formSubmit:
+				return m.submit()
+			case formCancel:
+				if m.mode == modeLocked {
+					return m, tea.Quit
+				}
+				m.form = nil
+			}
+			return m, cmd
+		}
+		return m.mainKey(msg)
+	}
+	return m, nil
+}
+
+func (m model) fail(err error) (tea.Model, tea.Cmd) {
+	m.err, m.notice = err.Error(), ""
+	return m, nil
+}
+
+func (m model) saved(what string) (tea.Model, tea.Cmd) {
+	if err := app.Commit(m.st, m.cfg); err != nil {
+		return m.fail(err)
+	}
+	m.form, m.err, m.notice = nil, "", what
+	return m, nil
+}
+
+func (m model) submit() (tea.Model, tea.Cmd) {
+	f := m.form
+	switch m.formKind {
+	case "create":
+		if f.getRaw("pass") == "" || f.getRaw("pass") != f.getRaw("pass2") {
+			return m.fail(fmt.Errorf("passphrases are empty or do not match"))
+		}
+		st, err := vault.Create(m.cfg.VaultPath, f.getRaw("pass"))
+		if err != nil {
+			return m.fail(err)
+		}
+		m.st = st
+		app.Unlock(m.cfg, f.getRaw("pass"))
+		_ = m.cfg.Save()
+		m.openForm("wiz-termix", termixWizardForm(m.cfg.Termix))
+	case "unlock":
+		st, err := vault.Open(m.cfg.VaultPath, f.getRaw("pass"))
+		if err != nil {
+			return m.fail(err)
+		}
+		m.st = st
+		app.Unlock(m.cfg, f.getRaw("pass"))
+		m.mode, m.form = modeMain, nil
+	case "wiz-termix":
+		if u := f.get("url"); u != "" {
+			t := m.cfg.Termix
+			t.URL, t.Username = strings.TrimRight(u, "/"), f.get("user")
+			if t.Username == "" || f.getRaw("secret") == "" {
+				return m.fail(fmt.Errorf("username and password/API key are required (or clear the URL to skip)"))
+			}
+			if err := app.SaveTermixSecret(t, f.getRaw("secret"), nil); err != nil {
+				return m.fail(err)
+			}
+			t.Enabled = true
+			m.cfg.Termix = t
+			_ = m.cfg.Save()
+		}
+		m.openForm("wiz-import", importWizardForm())
+	case "wiz-import":
+		if f.get("import") == "yes" {
+			home, _ := os.UserHomeDir()
+			paths := []string{filepath.Join(home, ".ssh", "config")}
+			more, _ := filepath.Glob(filepath.Join(home, ".ssh", "config.d", "*.conf"))
+			rep := importer.SSHConfig(m.st.Doc, append(paths, more...))
+			m.notice = fmt.Sprintf("imported %d items", len(rep.Added))
+		}
+		m.mode, m.wizard = modeMain, false
+		return m.saved(m.notice)
+	case "host":
+		return m.submitHost()
+	case "cred":
+		return m.submitCred()
+	case "settings":
+		return m.submitSettings()
+	case "export":
+		e := m.st.Doc.Get(m.editID)
+		path := expand(f.get("path"))
+		if e == nil || path == "" {
+			return m.fail(fmt.Errorf("nothing to export"))
+		}
+		if _, err := os.Stat(path); err == nil {
+			return m.fail(fmt.Errorf("%s already exists; choose another path", path))
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return m.fail(err)
+		}
+		if err := os.WriteFile(path, []byte(e.PrivateKey), 0o600); err != nil {
+			return m.fail(err)
+		}
+		m.form, m.err, m.notice = nil, "", "key written to "+path
+	}
+	return m, nil
+}
+
+func expand(p string) string {
+	if strings.HasPrefix(p, "~/") {
+		h, _ := os.UserHomeDir()
+		return filepath.Join(h, p[2:])
+	}
+	return p
+}
+
+func (m model) submitHost() (tea.Model, tea.Cmd) {
+	f, doc := m.form, m.st.Doc
+	name := f.get("name")
+	if name == "" {
+		return m.fail(fmt.Errorf("name is required"))
+	}
+	e := doc.Get(m.editID)
+	if e == nil {
+		if doc.FindKind(vault.KindHost, name) != nil {
+			return m.fail(fmt.Errorf("a host named %q already exists", name))
+		}
+		e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost}
+	} else if o := doc.FindKind(vault.KindHost, name); o != nil && o.ID != e.ID {
+		return m.fail(fmt.Errorf("a host named %q already exists", name))
+	}
+	port := 0
+	if p := f.get("port"); p != "" {
+		var err error
+		if port, err = strconv.Atoi(p); err != nil || port < 1 || port > 65535 {
+			return m.fail(fmt.Errorf("port must be 1-65535"))
+		}
+	}
+	e.CredentialID, e.JumpHost = "", ""
+	if c := f.get("cred"); c != "" {
+		ce := doc.FindKind(vault.KindCredential, c)
+		if ce == nil {
+			return m.fail(fmt.Errorf("no credential named %q", c))
+		}
+		e.CredentialID = ce.ID
+	}
+	if j := f.get("jump"); j != "" {
+		je := doc.FindKind(vault.KindHost, j)
+		if je == nil || je.ID == e.ID {
+			return m.fail(fmt.Errorf("no other host named %q", j))
+		}
+		e.JumpHost = je.ID
+	}
+	e.Name, e.Hostname, e.Port, e.User, e.Folder = name, f.get("hostname"), port, f.get("user"), f.get("folder")
+	e.Patterns = strings.Fields(f.get("patterns"))
+	if e.Hostname == "" && len(e.Patterns) == 0 {
+		return m.fail(fmt.Errorf("give a hostname or at least one pattern"))
+	}
+	doc.Put(e)
+	return m.saved("host saved")
+}
+
+func (m model) submitCred() (tea.Model, tea.Cmd) {
+	f, doc := m.form, m.st.Doc
+	name := f.get("name")
+	if name == "" {
+		return m.fail(fmt.Errorf("name is required"))
+	}
+	e := doc.Get(m.editID)
+	if o := doc.FindKind(vault.KindCredential, name); o != nil && (e == nil || o.ID != e.ID) {
+		return m.fail(fmt.Errorf("a credential named %q already exists", name))
+	}
+	if e == nil {
+		e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, CredType: vault.CredType(f.get("type"))}
+	}
+	e.Name, e.Username, e.Folder = name, f.get("user"), f.get("folder")
+	if f.get("type") == "password" {
+		e.CredType = vault.CredPassword
+		if pw := f.getRaw("password"); pw != "" {
+			e.Password = pw
+		}
+		if e.Password == "" {
+			return m.fail(fmt.Errorf("a password is required"))
+		}
+	} else {
+		e.CredType = vault.CredKey
+		if kf := f.get("keyfile"); kf != "" {
+			raw, err := os.ReadFile(expand(kf))
+			if err != nil {
+				return m.fail(err)
+			}
+			if _, err := doc.UpsertKey(name, raw, f.getRaw("passphrase"), true); err != nil {
+				return m.fail(err)
+			}
+			if x := doc.FindKind(vault.KindCredential, name); x != nil && x.ID != e.ID && doc.Get(e.ID) == nil {
+				e = x // new credential created by UpsertKey
+			} else if x != nil && x.ID != e.ID {
+				return m.fail(fmt.Errorf("internal: name clash"))
+			}
+			e.Username, e.Folder = f.get("user"), f.get("folder")
+		} else if e.PrivateKey == "" && e.PublicKey == "" {
+			return m.fail(fmt.Errorf("choose a private key file"))
+		}
+	}
+	doc.Put(e)
+	return m.saved("credential saved")
+}
+
+func (m model) submitSettings() (tea.Model, tea.Cmd) {
+	f := m.form
+	iv, err := strconv.Atoi(f.get("tInterval"))
+	if err != nil || iv < 10 {
+		return m.fail(fmt.Errorf("sync interval must be a number >= 10"))
+	}
+	c := m.cfg
+	c.VaultPath, c.Agent.Mode, c.Agent.Socket, c.Agent.PushTarget = expand(f.get("vaultPath")), f.get("agentMode"), expand(f.get("socket")), expand(f.get("pushTarget"))
+	c.KeyringUnlock, c.SSHConfigPath = f.get("keyring") == "yes", expand(f.get("sshConfig"))
+	c.Termix = settings.Termix{Enabled: f.get("tEnabled") == "yes", URL: strings.TrimRight(f.get("tURL"), "/"),
+		Username: f.get("tUser"), Direction: f.get("tDir"), IntervalSeconds: iv}
+	if c.Termix.Enabled && (c.Termix.URL == "" || c.Termix.Username == "") {
+		return m.fail(fmt.Errorf("Termix sync needs a URL and a username"))
+	}
+	if c.VaultPath == "" || c.Agent.Socket == "" || c.SSHConfigPath == "" {
+		return m.fail(fmt.Errorf("vault file, agent socket and ssh config path cannot be empty"))
+	}
+	if s := f.getRaw("tSecret"); s != "" {
+		if err := app.SaveTermixSecret(c.Termix, s, nil); err != nil {
+			return m.fail(err)
+		}
+	}
+	if err := c.Save(); err != nil {
+		return m.fail(err)
+	}
+	m.cfg, m.form, m.err = c, nil, ""
+	m.notice = "settings saved — restart the daemon to apply: systemctl --user restart sshvault"
+	return m, nil
+}
+
+// ---------- main-screen keys ----------
+
+func (m model) items() []*vault.Entry {
+	kind := vault.KindHost
+	if m.tab == tabCreds {
+		kind = vault.KindCredential
+	}
+	var out []*vault.Entry
+	for _, e := range m.st.Doc.Live(kind) {
+		if m.filter == "" || strings.Contains(strings.ToLower(e.Name+" "+e.Hostname+" "+e.Folder), strings.ToLower(m.filter)) {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func (m model) selected() *vault.Entry {
+	it := m.items()
+	c := m.cursor[m.tab-tabHosts]
+	if c < 0 || c >= len(it) {
+		return nil
+	}
+	return it[c]
+}
+
+func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	k := msg.String()
+	if m.confirm != "" {
+		if k == "y" {
+			m.st.Doc.Delete(m.confirm)
+			m.confirm = ""
+			return m.saved("deleted")
+		}
+		m.confirm, m.notice = "", "cancelled"
+		return m, nil
+	}
+	if m.filtering {
+		switch k {
+		case "enter", "esc":
+			m.filtering = false
+		case "backspace":
+			if r := []rune(m.filter); len(r) > 0 {
+				m.filter = string(r[:len(r)-1])
+			}
+		default:
+			if len(msg.Runes) > 0 {
+				m.filter += string(msg.Runes)
+			}
+		}
+		return m, nil
+	}
+	m.notice, m.err = "", ""
+	switch k {
+	case "q":
+		return m, tea.Quit
+	case "tab", "right", "l":
+		m.tab = (m.tab + 1) % 5
+		m.reveal = false
+	case "shift+tab", "left", "h":
+		m.tab = (m.tab + 4) % 5
+		m.reveal = false
+	case "1", "2", "3", "4", "5":
+		m.tab, m.reveal = tab(k[0]-'1'), false
+	}
+	switch m.tab {
+	case tabHosts, tabCreds:
+		return m.listKey(k)
+	case tabStatus:
+		switch k {
+		case "u":
+			w, keys, ok := app.Unlock(m.cfg, m.st.Passphrase)
+			switch {
+			case len(w) > 0:
+				m.err = w[0]
+			case ok:
+				m.notice = fmt.Sprintf("daemon unlocked, %d keys", keys)
+			default:
+				m.err = "daemon is not running (systemctl --user start sshvault)"
+			}
+			return m, fetchStatus(m.cfg)
+		case "l":
+			if _, err := agent.Ctl(m.cfg.Agent.Socket, "lock", ""); err != nil {
+				m.err = err.Error()
+			} else {
+				m.notice = "daemon locked"
+			}
+			return m, fetchStatus(m.cfg)
+		case "i":
+			rep := importer.SSHConfig(m.st.Doc, []string{expand("~/.ssh/config")})
+			m.notice = fmt.Sprintf("imported %d items from ~/.ssh/config (%d skipped)", len(rep.Added), len(rep.Skipped))
+			return m.saved(m.notice)
+		}
+	case tabSettings:
+		if k == "enter" || k == "e" {
+			m.openForm("settings", settingsForm(m.cfg))
+		}
+	case tabSync:
+		if (k == "s" || k == "d") && !m.syncing {
+			if !m.cfg.Termix.Enabled {
+				m.err = "Termix sync is off — enable it under Settings"
+				return m, nil
+			}
+			m.syncing, m.syncRes = true, nil
+			dry := k == "d"
+			st, cfg := m.st, m.cfg
+			return m, func() tea.Msg {
+				res, err := app.RunSync(st, cfg, dry, false, "", nil)
+				return syncDoneMsg{res, err, dry}
+			}
+		}
+	}
+	return m, nil
+}
+
+func (m model) listKey(k string) (tea.Model, tea.Cmd) {
+	ci := m.tab - tabHosts
+	it := m.items()
+	switch k {
+	case "down", "j":
+		if m.cursor[ci] < len(it)-1 {
+			m.cursor[ci]++
+		}
+	case "up", "k":
+		if m.cursor[ci] > 0 {
+			m.cursor[ci]--
+		}
+	case "/":
+		m.filtering, m.filter = true, ""
+	case "esc":
+		m.filter = ""
+	case "a":
+		if m.tab == tabHosts {
+			m.editID = ""
+			m.openForm("host", hostForm(&m, nil))
+		} else {
+			m.editID = ""
+			m.openForm("cred", credForm(nil))
+		}
+	case "e", "enter":
+		if e := m.selected(); e != nil {
+			m.editID = e.ID
+			if e.Kind == vault.KindHost {
+				m.openForm("host", hostForm(&m, e))
+			} else {
+				m.openForm("cred", credForm(e))
+			}
+		}
+	case "d":
+		if e := m.selected(); e != nil {
+			m.confirm = e.ID
+		}
+	case "v":
+		m.reveal = !m.reveal
+	case "x":
+		if e := m.selected(); e != nil && e.Kind == vault.KindCredential {
+			if e.PrivateKey == "" {
+				m.err = "this credential has no private key to export"
+			} else {
+				m.editID = e.ID
+				m.openForm("export", exportForm(e.Name))
+			}
+		}
+	}
+	return m, nil
+}
+
+// ---------- view ----------
+
+func (m model) View() string {
+	if m.form != nil {
+		body := cBox.Render(m.form.view())
+		if m.err != "" {
+			body += "\n" + cErr.Render("✗ "+m.err)
+		}
+		if m.notice != "" {
+			body += "\n" + cOK.Render(m.notice)
+		}
+		return body + "\n"
+	}
+	var b strings.Builder
+	var tabs []string
+	for i, n := range tabNames {
+		s := fmt.Sprintf(" %d %s ", i+1, n)
+		if tab(i) == m.tab {
+			s = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("0")).Background(lipgloss.Color("212")).Render(s)
+		} else {
+			s = cDim.Render(s)
+		}
+		tabs = append(tabs, s)
+	}
+	b.WriteString(strings.Join(tabs, " ") + "\n\n")
+	switch m.tab {
+	case tabStatus:
+		b.WriteString(m.viewStatus())
+	case tabHosts, tabCreds:
+		b.WriteString(m.viewList())
+	case tabSettings:
+		b.WriteString(m.viewSettings())
+	case tabSync:
+		b.WriteString(m.viewSync())
+	}
+	b.WriteString("\n")
+	if m.confirm != "" {
+		name := ""
+		if e := m.st.Doc.Get(m.confirm); e != nil {
+			name = e.Name
+		}
+		b.WriteString(cErr.Render(fmt.Sprintf("Delete %q? (y = yes, any other key = no)", name)) + "\n")
+	}
+	if m.err != "" {
+		b.WriteString(cErr.Render("✗ "+m.err) + "\n")
+	}
+	if m.notice != "" {
+		b.WriteString(cOK.Render("✓ "+m.notice) + "\n")
+	}
+	b.WriteString(cDim.Render(m.footer()))
+	return b.String()
+}
+
+func (m model) footer() string {
+	common := "tab/1-5 switch · q quit"
+	switch m.tab {
+	case tabHosts:
+		return "↑↓ select · a add · e edit · d delete · / filter · " + common
+	case tabCreds:
+		return "↑↓ select · a add · e edit · d delete · v reveal secrets · x export key · / filter · " + common
+	case tabStatus:
+		return "u unlock daemon · l lock daemon · i import ~/.ssh/config · " + common
+	case tabSettings:
+		return "enter edit settings · " + common
+	default:
+		return "s sync now · d dry run · " + common
+	}
+}
+
+func (m model) viewStatus() string {
+	var b strings.Builder
+	row := func(k, v string) { b.WriteString(cLabel.Render(pad(k, 14)) + v + "\n") }
+	d := m.st.Doc
+	row("Vault", fmt.Sprintf("%s  (%d hosts, %d credentials)", m.cfg.VaultPath, len(d.Live(vault.KindHost)), len(d.Live(vault.KindCredential))))
+	switch {
+	case m.status == nil:
+		row("Daemon", cErr.Render("not running")+cDim.Render("  → systemctl --user start sshvault   (or: sshvault install)"))
+	case m.status.Locked:
+		row("Daemon", cErr.Render("running, LOCKED")+cDim.Render("  → press u to unlock"))
+	default:
+		row("Daemon", cOK.Render(fmt.Sprintf("running, unlocked, %d keys served", m.status.Keys)))
+	}
+	row("Agent socket", m.cfg.Agent.Socket+cDim.Render("  (mode "+m.cfg.Agent.Mode+")"))
+	row("ssh config", m.cfg.SSHConfigPath)
+	row("Keyring", map[bool]string{true: "passphrase cached → daemon unlocks at login", false: "off (unlock manually)"}[m.cfg.KeyringUnlock])
+	t := m.cfg.Termix
+	if t.Enabled {
+		s := fmt.Sprintf("%s as %s, %s every %ds", t.URL, t.Username, t.Direction, t.IntervalSeconds)
+		if m.status != nil && m.status.LastSync != "" {
+			s += cDim.Render("  last sync " + m.status.LastSync)
+			if m.status.SyncErr != "" {
+				s += "\n" + pad("", 14) + cErr.Render("last sync failed: "+m.status.SyncErr)
+			}
+		}
+		row("Termix", s)
+	} else {
+		row("Termix", cDim.Render("sync off (Settings tab)"))
+	}
+	return b.String()
+}
+
+func trunc(s string, n int) string {
+	if r := []rune(s); n > 1 && len(r) > n {
+		return string(r[:n-1]) + "…"
+	}
+	return s
+}
+
+func (m model) viewList() string {
+	it := m.items()
+	ci := m.tab - tabHosts
+	var b strings.Builder
+	if m.filtering || m.filter != "" {
+		b.WriteString(cLabel.Render("filter: ") + m.filter)
+		if m.filtering {
+			b.WriteString("▏")
+		}
+		b.WriteString("\n")
+	}
+	if len(it) == 0 {
+		return b.String() + cDim.Render("  nothing here yet — press a to add") + "\n"
+	}
+	cur := m.cursor[ci]
+	if cur >= len(it) {
+		cur = len(it) - 1
+	}
+	start := 0
+	rows := max(5, m.h-16)
+	if cur >= rows {
+		start = cur - rows + 1
+	}
+	for i := start; i < len(it) && i < start+rows; i++ {
+		e := it[i]
+		detail := m.detail(e)
+		line := fmt.Sprintf("%s %s %s %s", " ", pad(trunc(e.Name, 24), 24), pad(trunc(e.Folder, 12), 12), trunc(detail, max(10, m.w-46)))
+		if i == cur {
+			line = cSel.Render("▸" + line[1:])
+		}
+		b.WriteString(line + "\n")
+	}
+	if e := it[cur]; e != nil {
+		b.WriteString("\n" + cBox.Render(m.card(e)) + "\n")
+	}
+	return b.String()
+}
+
+func (m model) detail(e *vault.Entry) string {
+	if e.Kind == vault.KindCredential {
+		switch {
+		case e.CredType == vault.CredPassword:
+			return "password · " + e.Username
+		case e.PrivateKey == "":
+			return "key (public only) · " + e.Username
+		}
+		return "key · " + e.Username
+	}
+	d := ""
+	if e.Hostname != "" {
+		d = fmt.Sprintf("%s@%s:%d", e.User, e.Hostname, max(e.Port, 22))
+		if e.Port == 0 {
+			d = fmt.Sprintf("%s@%s", e.User, e.Hostname)
+		}
+	}
+	if len(e.Patterns) > 0 {
+		d += " [" + strings.Join(e.Patterns, " ") + "]"
+	}
+	return strings.TrimPrefix(d, "@")
+}
+
+func (m model) card(e *vault.Entry) string {
+	var l []string
+	add := func(k, v string) {
+		if v != "" {
+			l = append(l, cLabel.Render(pad(k, 12))+v)
+		}
+	}
+	add("name", e.Name)
+	add("folder", e.Folder)
+	if e.Kind == vault.KindHost {
+		add("host", e.Hostname)
+		if c := m.st.Doc.Get(e.CredentialID); c != nil && !c.Deleted {
+			add("credential", c.Name)
+		}
+		if j := m.st.Doc.Get(e.JumpHost); j != nil && !j.Deleted {
+			add("jump via", j.Name)
+		}
+		add("patterns", strings.Join(e.Patterns, " "))
+		add("termix id", strconv.Itoa(e.TermixID))
+	} else {
+		add("type", string(e.CredType))
+		add("username", e.Username)
+		add("public key", trunc(e.PublicKey, 70))
+		secret := func(s string) string {
+			if s == "" {
+				return ""
+			}
+			if m.reveal {
+				return s
+			}
+			return "•••••• (v to reveal)"
+		}
+		add("password", secret(e.Password))
+		add("passphrase", secret(e.Passphrase))
+		add("private key", secret(e.PrivateKey))
+	}
+	add("updated", e.UpdatedAt.Local().Format("2006-01-02 15:04"))
+	return strings.Join(l, "\n")
+}
+
+func (m model) viewSettings() string {
+	c, t := m.cfg, m.cfg.Termix
+	var b strings.Builder
+	row := func(k, v string) { b.WriteString(cLabel.Render(pad(k, 22)) + v + "\n") }
+	row("Vault file", c.VaultPath)
+	row("Agent mode", c.Agent.Mode)
+	row("Agent socket", c.Agent.Socket)
+	if c.Agent.PushTarget != "" {
+		row("Push target", c.Agent.PushTarget)
+	}
+	row("Unlock via keyring", yesNo(c.KeyringUnlock))
+	row("ssh config output", c.SSHConfigPath)
+	row("Termix sync", yesNo(t.Enabled))
+	if t.Enabled || t.URL != "" {
+		row("  URL / user", t.URL+" · "+t.Username)
+		row("  direction / interval", fmt.Sprintf("%s · every %ds", t.Direction, t.IntervalSeconds))
+	}
+	b.WriteString("\n" + cHelp.Render("Press enter to edit. Every setting is explained in the form.") + "\n")
+	return b.String()
+}
+
+func (m model) viewSync() string {
+	var b strings.Builder
+	if !m.cfg.Termix.Enabled {
+		return cDim.Render("Termix sync is off. Enable it under Settings (URL, username and password or API key).") + "\n"
+	}
+	b.WriteString(cLabel.Render("Server: ") + m.cfg.Termix.URL + cDim.Render("  ("+m.cfg.Termix.Direction+")") + "\n\n")
+	if m.syncing {
+		return b.String() + cActive.Render("syncing…") + "\n"
+	}
+	if m.syncRes == nil {
+		return b.String() + cDim.Render("Press d for a dry run (shows what would change), s to sync now.") + "\n"
+	}
+	if m.syncDry {
+		b.WriteString(cTitle.Render("Dry run — nothing was changed") + "\n")
+	}
+	if len(m.syncRes.Actions) == 0 {
+		b.WriteString(cOK.Render("already in sync") + "\n")
+	}
+	for i, a := range m.syncRes.Actions {
+		if i >= max(5, m.h-12) {
+			b.WriteString(cDim.Render(fmt.Sprintf("… and %d more", len(m.syncRes.Actions)-i)) + "\n")
+			break
+		}
+		b.WriteString("  " + a.String() + "\n")
+	}
+	return b.String()
+}

@@ -1,0 +1,253 @@
+package termix
+
+import (
+	"errors"
+	"os/exec"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/hatsuraide/sshvault/internal/vault"
+)
+
+type fake struct {
+	creds, hosts map[int]Obj
+	keys         map[int]string // credential id -> private key
+	secrets      map[int]map[string]string
+	next         int
+}
+
+func newFake() *fake {
+	return &fake{creds: map[int]Obj{}, hosts: map[int]Obj{}, keys: map[int]string{}, secrets: map[int]map[string]string{}, next: 1}
+}
+func stamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
+func (f *fake) ListCredentials() ([]Obj, error) {
+	var o []Obj
+	for _, c := range f.creds {
+		o = append(o, c)
+	}
+	return o, nil
+}
+func (f *fake) GetCredential(id int) (Obj, error) { return f.creds[id], nil }
+func (f *fake) CreateCredential(b map[string]any) (Obj, error) {
+	id := f.next
+	f.next++
+	c := Obj{"id": float64(id), "updatedAt": stamp()}
+	for k, v := range b {
+		c[k] = v
+	}
+	if k, ok := b["key"].(string); ok {
+		f.keys[id] = k
+		pub, _ := vault.PublicFromPrivate([]byte(k), "")
+		c["publicKey"] = pub
+		delete(c, "key")
+	}
+	f.creds[id] = c
+	return c, nil
+}
+func (f *fake) UpdateCredential(id int, b map[string]any) error {
+	for k, v := range b {
+		f.creds[id][k] = v
+	}
+	f.creds[id]["updatedAt"] = stamp()
+	return nil
+}
+func (f *fake) DeleteCredential(id int) error { delete(f.creds, id); return nil }
+func (f *fake) ListHosts() ([]Obj, error) {
+	var o []Obj
+	for _, h := range f.hosts {
+		o = append(o, h)
+	}
+	return o, nil
+}
+func (f *fake) CreateHost(b map[string]any) (Obj, error) {
+	id := f.next
+	f.next++
+	h := Obj{"id": float64(id), "updatedAt": stamp(), "pin": true}
+	for k, v := range b {
+		h[k] = v
+	}
+	f.hosts[id] = h
+	return h, nil
+}
+func (f *fake) UpdateHost(id int, h Obj) error { h["updatedAt"] = stamp(); f.hosts[id] = h; return nil }
+func (f *fake) DeleteHost(id int) error        { delete(f.hosts, id); return nil }
+func (f *fake) RevealHostSecret(id int, field string) (string, error) {
+	h := f.hosts[id]
+	if h.Str("authType") == "credential" && field == "key" {
+		if k := f.keys[h.Int("credentialId")]; k != "" {
+			return k, nil
+		}
+	}
+	if v := f.secrets[id][field]; v != "" {
+		return v, nil
+	}
+	return "", errors.New("none")
+}
+
+func genKey(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", dir+"/k").CombinedOutput(); err != nil {
+		t.Skipf("ssh-keygen: %v %s", err, out)
+	}
+	b, _ := exec.Command("cat", dir+"/k").Output()
+	return string(b)
+}
+
+func run(t *testing.T, d *vault.Document, f *fake, o Options) *Result {
+	t.Helper()
+	r, err := Sync(d, f, o)
+	if err != nil || len(r.Errors) > 0 {
+		t.Fatalf("sync: %v %v", err, r.Errors)
+	}
+	time.Sleep(3 * time.Millisecond)
+	return r
+}
+
+func verbs(r *Result) string {
+	var s []string
+	for _, a := range r.Actions {
+		s = append(s, a.Verb+":"+a.Name)
+	}
+	return strings.Join(s, ",")
+}
+
+func setup(t *testing.T) (*vault.Document, *fake) {
+	d := vault.NewDocument()
+	key := genKey(t)
+	c, _ := d.UpsertKey("deploy", []byte(key), "", false)
+	c.Username = "root"
+	d.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: c.ID, Folder: "prod", Tags: []string{"b", "a"}})
+	d.Put(&vault.Entry{ID: "h0", Kind: vault.KindHost, Name: "pat", Patterns: []string{"*.lan"}}) // never pushed
+	return d, newFake()
+}
+
+func TestPushIdempotentAndDryRun(t *testing.T) {
+	d, f := setup(t)
+	dr := run(t, d, f, Options{DryRun: true})
+	if len(f.creds)+len(f.hosts) != 0 || d.FindKind(vault.KindHost, "web").TermixID != 0 || len(dr.Actions) != 2 {
+		t.Fatalf("dry run must not change anything: %s", verbs(dr))
+	}
+	r := run(t, d, f, Options{})
+	if len(f.creds) != 1 || len(f.hosts) != 1 {
+		t.Fatalf("push: %s", verbs(r))
+	}
+	web := d.FindKind(vault.KindHost, "web")
+	h := f.hosts[web.TermixID]
+	if h.Str("authType") != "credential" || h.Str("username") != "root" || h.Int("port") != 2222 || h.Int("credentialId") != d.FindKind(vault.KindCredential, "deploy").TermixID {
+		t.Fatalf("remote host: %+v", h)
+	}
+	if r2 := run(t, d, f, Options{}); len(r2.Actions) != 0 {
+		t.Fatalf("second sync must be a no-op, got %s", verbs(r2))
+	}
+}
+
+func TestNewestWinsBothWays(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	web := d.FindKind(vault.KindHost, "web")
+	// remote edit (newer) -> local
+	f.hosts[web.TermixID]["folder"], f.hosts[web.TermixID]["updatedAt"] = "staging", stamp()
+	time.Sleep(3 * time.Millisecond)
+	run(t, d, f, Options{})
+	if web.Folder != "staging" {
+		t.Fatalf("pull: %q", web.Folder)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("ping-pong: %s", verbs(r))
+	}
+	// local edit (newer) -> remote, and the remote's unrelated fields survive
+	f.hosts[web.TermixID]["pin"] = true
+	web.Notes = "hello"
+	d.Put(web)
+	run(t, d, f, Options{})
+	if h := f.hosts[web.TermixID]; h.Str("notes") != "hello" || h["pin"] != true {
+		t.Fatalf("push: %+v", h)
+	}
+}
+
+func TestPruneAndTombstones(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	web := d.FindKind(vault.KindHost, "web")
+	rid := web.TermixID
+	d.Delete(web.ID)
+	r := run(t, d, f, Options{})
+	if f.hosts[rid] == nil || !strings.Contains(verbs(r), "keep remote") {
+		t.Fatalf("must not delete without --prune: %s", verbs(r))
+	}
+	if len(d.Live(vault.KindHost)) != 1 { // only pattern host live; remote must not be re-pulled
+		t.Fatalf("tombstoned host was resurrected: %d", len(d.Live(vault.KindHost)))
+	}
+	run(t, d, f, Options{Prune: true})
+	if f.hosts[rid] != nil {
+		t.Fatal("--prune should delete remote")
+	}
+}
+
+func TestPullCreatesHostsCredentialsAndKeys(t *testing.T) {
+	d := vault.NewDocument()
+	f := newFake()
+	key := genKey(t)
+	pub, _ := vault.PublicFromPrivate([]byte(key), "")
+	c, _ := f.CreateCredential(map[string]any{"name": "k1", "authType": "key", "username": "u", "key": key, "tags": []any{}})
+	f.CreateHost(map[string]any{"name": "srv", "ip": "1.2.3.4", "port": 22, "username": "u", "authType": "credential", "credentialId": c.ID(), "tags": []any{"t"}})
+	h2, _ := f.CreateHost(map[string]any{"name": "inline", "ip": "1.2.3.5", "port": 22, "username": "root", "authType": "password"})
+	f.secrets[h2.ID()] = map[string]string{"password": "pw"}
+	run(t, d, f, Options{})
+	k := d.FindKind(vault.KindCredential, "k1")
+	if k == nil || k.PrivateKey != key || !vault.SamePublic(k.PublicKey, pub) || k.TermixID != c.ID() {
+		t.Fatalf("credential/key not pulled: %+v", k)
+	}
+	srv := d.FindKind(vault.KindHost, "srv")
+	if srv == nil || srv.CredentialID != k.ID || srv.Hostname != "1.2.3.4" || srv.Port != 0 {
+		t.Fatalf("host: %+v", srv)
+	}
+	in := d.FindKind(vault.KindHost, "inline")
+	ic := d.Get(in.CredentialID)
+	if ic == nil || ic.Password != "pw" || !ic.NoSync {
+		t.Fatalf("inline auth: %+v", ic)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not idempotent: %s", verbs(r))
+	}
+	if len(f.creds) != 1 {
+		t.Fatal("inline credential must not be pushed")
+	}
+}
+
+func TestJumpHostAndDirection(t *testing.T) {
+	d, f := setup(t)
+	d.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com", User: "jump"})
+	web := d.FindKind(vault.KindHost, "web")
+	web.JumpHost = "j"
+	d.Put(web)
+	run(t, d, f, Options{Direction: "pull"})
+	if len(f.hosts) != 0 {
+		t.Fatal("pull-only must not push")
+	}
+	run(t, d, f, Options{Direction: "push"})
+	jid := d.Get("j").TermixID
+	if f.hosts[web.TermixID].JumpHostID() != jid || jid == 0 {
+		t.Fatalf("jump host not pushed: %+v", f.hosts[web.TermixID]["jumpHosts"])
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not idempotent: %s", verbs(r))
+	}
+}
+
+func TestMarkOwned(t *testing.T) {
+	h := Obj{"defaultOverrides": map[string]any{"core": []any{"sshPort"}, "docker": []any{}}}
+	h.MarkOwned("auth", "username", "jumpHosts", "auth")
+	core := h["defaultOverrides"].(map[string]any)["core"].([]any)
+	if len(core) != 4 || core[0] != "sshPort" {
+		t.Fatalf("core = %v", core)
+	}
+	// hosts without the field are left untouched (the server infers ownership)
+	g := Obj{"name": "x"}
+	g.MarkOwned("auth")
+	if _, ok := g["defaultOverrides"]; ok {
+		t.Fatal("must not invent defaultOverrides")
+	}
+}

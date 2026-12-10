@@ -1,0 +1,144 @@
+// Package vault implements the sshvault document model, its encrypted
+// single-file storage and entry-level merging.
+package vault
+
+import (
+	"sort"
+	"time"
+)
+
+const FormatVersion = 1
+
+type Kind string
+
+const (
+	KindCredential Kind = "credential"
+	KindHost       Kind = "host"
+)
+
+type CredType string
+
+const (
+	CredKey      CredType = "key"
+	CredPassword CredType = "password"
+)
+
+// Entry is a credential or a host. Fields not relevant to a kind stay empty.
+// Every entry carries UpdatedAt so two copies of the vault can be merged
+// per entry; deletions are kept as tombstones (Deleted = true).
+type Entry struct {
+	ID        string    `json:"id"`
+	Kind      Kind      `json:"kind"`
+	Name      string    `json:"name"`
+	Folder    string    `json:"folder,omitempty"` // environment / Termix folder
+	Tags      []string  `json:"tags,omitempty"`
+	Notes     string    `json:"notes,omitempty"`
+	TermixID  int       `json:"termixId,omitempty"`
+	NoSync    bool      `json:"noSync,omitempty"` // never push to Termix (e.g. inline host auth)
+	UpdatedAt time.Time `json:"updatedAt"`
+	Deleted   bool      `json:"deleted,omitempty"`
+
+	// credential
+	CredType   CredType `json:"credType,omitempty"`
+	Username   string   `json:"username,omitempty"`
+	PrivateKey string   `json:"privateKey,omitempty"`
+	PublicKey  string   `json:"publicKey,omitempty"`
+	Passphrase string   `json:"passphrase,omitempty"`
+	Password   string   `json:"password,omitempty"`
+
+	// host
+	Hostname     string   `json:"hostname,omitempty"`
+	Port         int      `json:"port,omitempty"`
+	User         string   `json:"user,omitempty"`
+	CredentialID string   `json:"credentialId,omitempty"`
+	JumpHost     string   `json:"jumpHost,omitempty"` // entry ID of another host
+	Patterns     []string `json:"patterns,omitempty"` // extra ssh Host patterns
+}
+
+// Document is the decrypted content of a vault file.
+type Document struct {
+	Version int      `json:"version"`
+	Entries []*Entry `json:"entries"`
+}
+
+func NewDocument() *Document { return &Document{Version: FormatVersion} }
+
+// Live returns non-deleted entries of the given kind ("" = all), sorted by name.
+func (d *Document) Live(kind Kind) []*Entry {
+	var out []*Entry
+	for _, e := range d.Entries {
+		if e.Deleted || (kind != "" && e.Kind != kind) {
+			continue
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Get returns an entry by ID (including tombstones).
+func (d *Document) Get(id string) *Entry {
+	for _, e := range d.Entries {
+		if e.ID == id {
+			return e
+		}
+	}
+	return nil
+}
+
+// Find returns a live entry by ID or exact name.
+func (d *Document) Find(ref string) *Entry {
+	for _, e := range d.Entries {
+		if !e.Deleted && (e.ID == ref || e.Name == ref) {
+			return e
+		}
+	}
+	return nil
+}
+
+// Put inserts or replaces an entry and stamps UpdatedAt.
+func (d *Document) Put(e *Entry) {
+	e.UpdatedAt = time.Now().UTC()
+	for i, old := range d.Entries {
+		if old.ID == e.ID {
+			d.Entries[i] = e
+			return
+		}
+	}
+	d.Entries = append(d.Entries, e)
+}
+
+// PutAt is Put with an explicit timestamp (used when adopting remote state).
+func (d *Document) PutAt(e *Entry, t time.Time) {
+	d.Put(e)
+	e.UpdatedAt = t.UTC()
+}
+
+// Delete turns an entry into a tombstone, dropping its secrets.
+func (d *Document) Delete(id string) bool {
+	e := d.Get(id)
+	if e == nil || e.Deleted {
+		return false
+	}
+	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, Deleted: true, UpdatedAt: time.Now().UTC()}
+	return true
+}
+
+// Merge folds other into d: per entry the newest UpdatedAt wins; on an exact
+// tie a tombstone wins. It reports whether d changed.
+func (d *Document) Merge(other *Document) bool {
+	changed := false
+	for _, oe := range other.Entries {
+		mine := d.Get(oe.ID)
+		switch {
+		case mine == nil:
+			c := *oe
+			d.Entries = append(d.Entries, &c)
+			changed = true
+		case oe.UpdatedAt.After(mine.UpdatedAt) || (oe.UpdatedAt.Equal(mine.UpdatedAt) && oe.Deleted && !mine.Deleted):
+			*mine = *oe
+			changed = true
+		}
+	}
+	return changed
+}
