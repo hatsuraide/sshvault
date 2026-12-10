@@ -64,10 +64,30 @@ func (d *Document) UpsertKey(name string, raw []byte, passphrase string, force b
 		e = &Entry{ID: uuid.NewString(), Kind: KindCredential, Name: name}
 	} else if e.PublicKey != "" && !SamePublic(e.PublicKey, pub) && !force {
 		return nil, fmt.Errorf("%q already holds a different key (use --force to replace)", name)
+	} else if e.CredType == CredPassword && e.Password != "" && !force {
+		return nil, fmt.Errorf("%q is a password credential (use --force to turn it into a key; its password is removed)", name)
 	}
-	e.CredType, e.PrivateKey, e.PublicKey, e.Passphrase = CredKey, string(raw), pub, passphrase
+	e.SetType(CredKey)
+	e.PrivateKey, e.PublicKey, e.Passphrase = string(raw), pub, passphrase
 	d.Put(e)
 	return e, nil
+}
+
+// SetType changes a credential's type and drops the secrets of the old type
+// (a credential is either a key or a password). Everything else stays: name,
+// user, folder, notes, tags, the Termix link and the hosts that use it.
+func (e *Entry) SetType(t CredType) {
+	if e.CredType == t || (t == CredKey && e.CredType == "") {
+		e.CredType = t
+		return
+	}
+	switch t {
+	case CredPassword:
+		e.PrivateKey, e.PublicKey, e.Passphrase = "", "", ""
+	case CredKey:
+		e.Password = ""
+	}
+	e.CredType = t
 }
 
 // UpsertPublic records a public-only key credential (private half added later).

@@ -107,8 +107,7 @@ func TestPassphraseResetButton(t *testing.T) {
 			}
 		}
 		m = send(m, typ("e"))
-		m.form.idx = 4 // Key passphrase
-		m.form.step(0)
+		focusField(m, "passphrase")
 		return m
 	}
 	m = edit("plain")
@@ -307,8 +306,7 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 	// editing: generate on top replaces the key; empty comment = user@host
 	oldPub := e.PublicKey
 	m = send(m, typ("e"))
-	m.form.idx = 3 // Private key (no Type field when editing)
-	m.form.step(0)
+	focusField(m, "keyfile")
 	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlS))
 	e = m.st.Doc.FindKind(vault.KindCredential, "gen")
 	if m.err != "" || e.PublicKey == oldPub || !strings.HasPrefix(e.PublicKey, "ssh-ed25519 ") ||
@@ -318,8 +316,7 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 
 	// ctrl+g again undoes, and pasting a key ends generate mode
 	m = send(m, typ("e"))
-	m.form.idx = 3
-	m.form.step(0)
+	focusField(m, "keyfile")
 	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlG))
 	if m.form.generating || m.form.dirty() {
 		t.Fatal("ctrl+g twice must undo")
@@ -327,5 +324,70 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 	m = send(m, key(tea.KeyCtrlG), typ("/some/path"))
 	if m.form.generating {
 		t.Fatal("typing a key must end generate mode")
+	}
+}
+
+// focusField puts the cursor on the field with the given key.
+func focusField(m model, k string) {
+	for i, fl := range m.form.fields {
+		if fl.key == k {
+			m.form.idx = i
+			m.form.focus()
+			return
+		}
+	}
+	panic("no field " + k)
+}
+
+// Changing a credential's type works like adding one, but keeps the entry:
+// its ID, Termix link, user, folder and the hosts that use it.
+func TestCredentialTypeChange(t *testing.T) {
+	m, _ := unlocked(t)
+	raw, _ := vault.GenerateKey("ed25519", "x@y", "")
+	c, err := m.st.Doc.UpsertKey("deploy", raw, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.Username, c.Folder, c.TermixID = "root", "prod", 42
+	m.st.Doc.Put(c)
+	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.1", CredentialID: c.ID})
+	m.tab = tabCreds
+	m = send(m, typ("e"))
+	focusField(m, "keyfile")
+	if !strings.Contains(m.form.view(m.w), "Empty = keep") {
+		t.Fatal("same type: stored values are kept")
+	}
+	// key -> password
+	focusField(m, "type")
+	m = send(m, key(tea.KeyEnter), typ("password"), key(tea.KeyEnter))
+	focusField(m, "password")
+	if strings.Contains(m.form.view(m.w), "Empty = keep") {
+		t.Fatal("after a type change nothing can be kept")
+	}
+	m = send(m, key(tea.KeyCtrlS))
+	if !strings.Contains(m.err, "password is required") {
+		t.Fatalf("switch without a password: %q", m.err)
+	}
+	m = send(m, typ("s3cret"), key(tea.KeyCtrlS))
+	e := m.st.Doc.Get(c.ID)
+	if m.err != "" || e.CredType != vault.CredPassword || e.Password != "s3cret" || e.PrivateKey != "" || e.PublicKey != "" ||
+		e.TermixID != 42 || e.Username != "root" || e.Folder != "prod" || m.st.Doc.Get("h").CredentialID != c.ID {
+		t.Fatalf("key -> password: err %q, %+v", m.err, e)
+	}
+	// password -> key, generated
+	m = send(m, typ("e"))
+	focusField(m, "type")
+	m = send(m, key(tea.KeyEnter), typ("key"), key(tea.KeyEnter), key(tea.KeyCtrlS))
+	if !strings.Contains(m.err, "private key") {
+		t.Fatalf("switch without a key: %q", m.err)
+	}
+	focusField(m, "keyfile")
+	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlS))
+	e = m.st.Doc.Get(c.ID)
+	if m.err != "" || e.CredType != vault.CredKey || e.PrivateKey == "" || e.Password != "" || e.TermixID != 42 || e.ID != c.ID {
+		t.Fatalf("password -> key: err %q, %+v", m.err, e)
+	}
+	if n := len(m.st.Doc.Live(vault.KindCredential)); n != 1 {
+		t.Fatalf("type change must not create a second credential (%d)", n)
 	}
 }

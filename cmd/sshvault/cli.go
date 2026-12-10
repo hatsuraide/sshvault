@@ -371,7 +371,7 @@ func dispatch(cmd string, args []string) error {
 		return commit(s, cfg)
 
 	case "add-password":
-		f := parseFlags(args)
+		f := parseFlags(args, "force")
 		if len(f.pos) != 1 {
 			return usageErr("add-password")
 		}
@@ -388,10 +388,11 @@ func dispatch(cmd string, args []string) error {
 		if e == nil {
 			e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, Name: f.pos[0]}
 			verb = "added"
-		} else if e.CredType == vault.CredKey && e.PrivateKey != "" {
-			return fmt.Errorf("%q is a key credential: remove it first or pick another name", f.pos[0])
+		} else if e.CredType != vault.CredPassword && (e.PrivateKey != "" || e.PublicKey != "") && !f.on["force"] {
+			return fmt.Errorf("%q is a key credential (use --force to turn it into a password; its key is removed)", f.pos[0])
 		}
-		e.CredType, e.Password = vault.CredPassword, pw
+		e.SetType(vault.CredPassword)
+		e.Password = pw
 		if v := f.get("user"); v != "" {
 			e.Username = v
 		}

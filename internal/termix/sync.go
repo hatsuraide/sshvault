@@ -380,6 +380,9 @@ func (s *syncer) mergeCred(e *vault.Entry, rc, detail Obj, rid int, rhosts []Obj
 
 func credSnapL(e *vault.Entry) string {
 	pub, _ := vault.CanonicalPublicKey(e.PublicKey)
+	if e.CredType == vault.CredPassword {
+		pub = ""
+	}
 	return snap(e.Name, e.Folder, e.Username, e.Notes, sortedTags(e.Tags), credAuth(e), pub, e.Password, e.Passphrase)
 }
 
@@ -387,6 +390,9 @@ func credSnapL(e *vault.Entry) string {
 // fetched, otherwise the local value stands in so they never look changed.
 func credSnapR(e *vault.Entry, rc, detail Obj) string {
 	pub, _ := vault.CanonicalPublicKey(rc.Str("publicKey"))
+	if rc.Str("authType") == "password" {
+		pub = "" // Termix keeps the old public key when a key becomes a password
+	}
 	pw, pp := e.Password, e.Passphrase
 	if detail != nil {
 		pw, pp = detail.Str("password"), detail.Str("keyPassword")
@@ -433,6 +439,9 @@ func credBody(e *vault.Entry, withSecret, fill bool) map[string]any {
 func credDiff(e *vault.Entry, rc, detail Obj) (meta, secret bool) {
 	meta = e.Name != rc.Str("name") || e.Folder != rc.Str("folder") || e.Username != rc.Str("username") ||
 		e.Notes != rc.Str("description") || !sameSet(e.Tags, rc.Tags()) || credAuth(e) != rc.Str("authType")
+	if credAuth(e) != rc.Str("authType") {
+		return meta, true // the type changed: the new secret must go along
+	}
 	switch e.CredType {
 	case vault.CredPassword:
 		secret = detail != nil && detail.Str("password") != e.Password
@@ -463,13 +472,23 @@ func (s *syncer) pullCred(e *vault.Entry, rc, detail Obj, rid int, rhosts []Obj,
 	if t := rc.Tags(); len(t) > 0 || !fill {
 		e.Tags = t
 	}
+	wasPassword := e.CredType == vault.CredPassword
 	if rc.Str("authType") == "password" {
-		e.CredType = vault.CredPassword
+		if detail != nil && detail.Str("password") != "" {
+			e.SetType(vault.CredPassword) // the type changed on Termix and the password came along: drop the old key
+		} else {
+			e.CredType = vault.CredPassword
+		}
 		if detail != nil {
 			set(&e.Password, detail.Str("password"))
 		}
 		return
 	}
+	defer func() { // turned into a key on Termix: drop the old password once the key is here
+		if wasPassword && e.PrivateKey != "" && vault.SamePublic(e.PublicKey, rc.Str("publicKey")) {
+			e.Password = ""
+		}
+	}()
 	e.CredType = vault.CredKey
 	remotePass := ""
 	if detail != nil {

@@ -154,3 +154,35 @@ func TestUpdateRules(t *testing.T) {
 		t.Fatal("auto-update must default to on for an existing settings.json without the key")
 	}
 }
+
+func TestCLICredentialTypeChange(t *testing.T) {
+	cfg := isolate(t)
+	if err := dispatch("gen-key", []string{"c"}); err != nil {
+		t.Fatal(err)
+	}
+	withStdin(t, "pw\n")
+	if err := dispatch("add-password", []string{"c"}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("key -> password needs --force: %v", err)
+	}
+	withStdin(t, "pw\n")
+	if err := dispatch("add-password", []string{"c", "--force"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ := vault.Open(cfg.VaultPath, "pw")
+	if e := st.Doc.FindKind(vault.KindCredential, "c"); e.CredType != vault.CredPassword || e.PrivateKey != "" || e.Password != "pw" {
+		t.Fatalf("after --force: %+v", e)
+	}
+	key, _ := vault.GenerateKey("ed25519", "", "")
+	kf := filepath.Join(t.TempDir(), "k")
+	os.WriteFile(kf, key, 0o600)
+	if err := dispatch("add-key", []string{"c", kf}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("password -> key needs --force: %v", err)
+	}
+	if err := dispatch("add-key", []string{"c", kf, "--force"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = vault.Open(cfg.VaultPath, "pw")
+	if e := st.Doc.FindKind(vault.KindCredential, "c"); e.CredType != vault.CredKey || e.Password != "" || e.PrivateKey == "" {
+		t.Fatalf("after add-key --force: %+v", e)
+	}
+}

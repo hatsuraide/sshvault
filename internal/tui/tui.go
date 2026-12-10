@@ -218,30 +218,29 @@ func credForm(e *vault.Entry) *form {
 	if e != nil {
 		name, user, folder = e.Name, e.Username, e.Folder
 	}
-	title, keep := "Add credential", ""
+	title, typ := "Add credential", "key"
 	if e != nil {
-		title, keep = "Edit credential", " Empty = keep"
+		title = "Edit credential"
+		if e.CredType == vault.CredPassword {
+			typ = "password"
+		}
 	}
-	pp := secretField("passphrase", "Key passphrase", strings.TrimSpace(keep)).onlyFor("key")
+	pp := secretField("passphrase", "Key passphrase", "").onlyFor("key").keeps()
 	if e != nil && e.Passphrase != "" {
 		pp = pp.resettable("remove")
 	}
-	fs := []field{textField("name", "Name", "", name)}
-	if e == nil {
-		fs = append(fs, choiceField("type", "Type", "", []string{"key", "password"}, "key"))
-	}
-	fs = append(fs,
+	f := newForm(title, "",
+		textField("name", "Name", "", name),
+		choiceField("type", "Type", "", []string{"key", "password"}, typ),
 		textField("user", "Username", "", user),
 		textField("folder", "Folder", "", folder),
-		textField("keyfile", "Private key", "Paste the key or a file path."+keep, "").long().generator().onlyFor("key"),
+		textField("keyfile", "Private key", "Paste the key or a file path.", "").long().generator().onlyFor("key").keeps(),
 		choiceField("keytype", "Key type", "", vault.KeyTypes, vault.KeyTypes[0]).onlyFor("key").forGenerate(),
 		placeholder(textField("comment", "Comment", "", ""), vault.DefaultComment()).onlyFor("key").forGenerate(),
 		pp,
-		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"))
-	f := newForm(title, "", fs...)
+		secretField("password", "Password", "").onlyFor("password").keeps())
 	if e != nil {
-		f.fixedType = string(e.CredType)
-		f.step(0)
+		f.origType = typ // switching the type is like adding: nothing to keep
 	}
 	return f
 }
@@ -494,18 +493,23 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 	if e == nil {
 		e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, CredType: vault.CredType(f.typ())}
 	}
-	e.Name, e.Username, e.Folder = name, f.get("user"), f.get("folder")
+	switched := f.origType != "" && f.typ() != f.origType
 	if f.typ() == "password" {
-		e.CredType = vault.CredPassword
-		if pw := f.getRaw("password"); pw != "" {
-			e.Password = pw
-		}
-		if e.Password == "" {
+		pw := f.getRaw("password")
+		if pw == "" && (switched || e.Password == "") {
 			return m.fail(fmt.Errorf("a password is required"))
 		}
+		e.Name, e.Username, e.Folder = name, f.get("user"), f.get("folder")
+		e.SetType(vault.CredPassword) // a former key is dropped
+		if pw != "" {
+			e.Password = pw
+		}
 	} else {
-		e.CredType = vault.CredKey
-		if in := f.get("keyfile"); in != "" || f.generating {
+		if switched && f.get("keyfile") == "" && !f.generating {
+			return m.fail(fmt.Errorf("paste a private key, give the path of a key file or generate one (ctrl+g)"))
+		}
+		e.Name, e.Username, e.Folder = name, f.get("user"), f.get("folder")
+		if in := f.get("keyfile"); in != "" || f.generating { // UpsertKey makes it a key (dropping a password)
 			var raw []byte
 			var err error
 			if f.generating { // as if the new key had been pasted, encrypted with the passphrase field

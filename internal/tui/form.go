@@ -21,7 +21,11 @@ type field struct {
 	cleared          bool
 	genButton        bool // ctrl+g switches the form to generating a new key instead of this value
 	genOnly          bool // shown only while generating
+	keepHint         bool // editing without a type change: "Empty = keep"
 }
+
+// keeps marks a secret field whose stored value stays when left empty.
+func (f field) keeps() field { f.keepHint = true; return f }
 
 // generator gives a field the "ctrl+g generate" button.
 func (f field) generator() field { f.genButton = true; return f }
@@ -101,6 +105,7 @@ type form struct {
 	fields       []field
 	idx          int
 	fixedType    string // type of an entry being edited (no Type field then)
+	origType     string // credential type when editing started ("" when adding)
 
 	// quick forms (unlock, one-line prompts) submit with enter on the last
 	// field and cancel without asking. Edit forms save with ctrl+s only.
@@ -417,8 +422,8 @@ func (f *form) view(width int) string {
 		b.WriteString(lab + " " + val + "\n")
 		if focused && f.picking {
 			b.WriteString(f.pickerView(indent, helpW))
-		} else if focused && fl.help != "" {
-			for _, ln := range strings.Split(cHelp.Width(helpW).Render(fl.help), "\n") {
+		} else if help := f.help(fl); focused && help != "" {
+			for _, ln := range strings.Split(cHelp.Width(helpW).Render(help), "\n") {
 				b.WriteString(indent + ln + "\n")
 			}
 		}
@@ -435,6 +440,18 @@ func (f *form) view(width int) string {
 		b.WriteString(cDim.Render("tab/↑↓ move · enter open list · ctrl+s save · esc cancel"))
 	}
 	return b.String()
+}
+
+// help is the hint of a field, with "Empty = keep" while editing a
+// credential without changing its type.
+func (f *form) help(fl *field) string {
+	if !fl.keepHint || f.origType == "" || f.origType != f.typ() {
+		return fl.help
+	}
+	if fl.help == "" {
+		return "Empty = keep"
+	}
+	return fl.help + " Empty = keep"
 }
 
 // pickerView lists the choices of the focused field (at most 8, scrolled).

@@ -50,6 +50,12 @@ func (f *fake) UpdateCredential(id int, b map[string]any) error {
 	for k, v := range b {
 		f.creds[id][k] = v
 	}
+	if k, ok := b["key"].(string); ok { // like Termix: the key is stored, only its public half is listed
+		f.keys[id] = k
+		pub, _ := vault.PublicFromPrivate([]byte(k), "")
+		f.creds[id]["publicKey"] = pub
+		delete(f.creds[id], "key")
+	}
 	f.creds[id]["updatedAt"] = stamp()
 	return nil
 }
@@ -358,5 +364,74 @@ func TestSudoPasswordPullsFromTermixAndFollowsChanges(t *testing.T) {
 	run(t, d, f, Options{})
 	if f.secrets[h.TermixID]["sudoPassword"] != "rotated" || rh["sudoPassword"] != nil {
 		t.Fatal("an empty local value must never clear the remote one")
+	}
+}
+
+// Changing a credential's type locally pushes the new type with its secret,
+// keeps the Termix link and settles.
+func TestCredentialTypeChangePushes(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	c := d.FindKind(vault.KindCredential, "deploy")
+	rid := c.TermixID
+
+	c.SetType(vault.CredPassword)
+	c.Password = "s3cret"
+	d.Put(c)
+	run(t, d, f, Options{})
+	if rc := f.creds[rid]; c.TermixID != rid || rc.Str("authType") != "password" || rc.Str("password") != "s3cret" {
+		t.Fatalf("key -> password not pushed: %+v", rc)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled after key -> password: %s", verbs(r))
+	}
+
+	key := genKey(t)
+	if _, err := d.UpsertKey("deploy", []byte(key), "", false); err == nil {
+		t.Fatal("turning a password into a key must need force")
+	}
+	if _, err := d.UpsertKey("deploy", []byte(key), "", true); err != nil {
+		t.Fatal(err)
+	}
+	c = d.FindKind(vault.KindCredential, "deploy")
+	if c.Password != "" || c.TermixID != rid {
+		t.Fatalf("password -> key: %+v", c)
+	}
+	run(t, d, f, Options{})
+	if rc := f.creds[rid]; rc.Str("authType") != "key" || !vault.SamePublic(rc.Str("publicKey"), c.PublicKey) || f.keys[rid] != key {
+		t.Fatalf("password -> key not pushed: %+v", rc)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled after password -> key: %s", verbs(r))
+	}
+}
+
+// A type change made on Termix is pulled; the old type's secret is dropped
+// once the new one has arrived.
+func TestCredentialTypeChangePulls(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	c := d.FindKind(vault.KindCredential, "deploy")
+	rid := c.TermixID
+	f.creds[rid]["authType"], f.creds[rid]["password"], f.creds[rid]["updatedAt"] = "password", "from-termix", stamp()
+	time.Sleep(3 * time.Millisecond)
+	run(t, d, f, Options{})
+	if c.CredType != vault.CredPassword || c.Password != "from-termix" || c.PrivateKey != "" {
+		t.Fatalf("key -> password pull: %+v", c)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(r))
+	}
+	key := genKey(t)
+	pub, _ := vault.PublicFromPrivate([]byte(key), "")
+	f.keys[rid] = key
+	f.creds[rid]["authType"], f.creds[rid]["publicKey"], f.creds[rid]["updatedAt"] = "key", pub, stamp()
+	time.Sleep(3 * time.Millisecond)
+	run(t, d, f, Options{})
+	if c.CredType != vault.CredKey || c.PrivateKey != key || c.Password != "" {
+		t.Fatalf("password -> key pull: %+v", c)
+	}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(r))
 	}
 }

@@ -302,12 +302,12 @@ func TestCredentialFormShowsOnlyRelevantFields(t *testing.T) {
 	if !strings.Contains(v, "Password") || strings.Contains(v, "Private key") || strings.Contains(v, "passphrase") {
 		t.Fatalf("password type view wrong:\n%s", v)
 	}
-	// editing never offers the other type's fields
+	// editing shows the type (it can be changed) but only the fields of the current one
 	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x"})
 	m.form = nil
 	m = send(m, typ("e"))
 	v = m.form.view(m.w)
-	if strings.Contains(v, "Type") || strings.Contains(v, "Password") {
+	if !strings.Contains(v, "key ▾") || strings.Contains(v, "Password") {
 		t.Fatalf("edit view wrong:\n%s", v)
 	}
 }
