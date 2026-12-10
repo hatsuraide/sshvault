@@ -435,3 +435,107 @@ func TestCredentialTypeChangePulls(t *testing.T) {
 		t.Fatalf("not settled: %s", verbs(r))
 	}
 }
+
+const acctA, acctB = "https://a.example|me", "https://b.example|me"
+
+// Deletions only travel when Prune (the syncDeletions setting) is on.
+func TestDeletionsFollowSetting(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{Account: acctA})
+	web := d.FindKind(vault.KindHost, "web")
+	rid := web.TermixID
+	d.Delete(web.ID)
+	r := run(t, d, f, Options{Account: acctA})
+	if f.hosts[rid] == nil || !strings.Contains(verbs(r), "keep remote:web") {
+		t.Fatalf("setting off: the remote host must stay: %s", verbs(r))
+	}
+	run(t, d, f, Options{Account: acctA, Prune: true})
+	if f.hosts[rid] != nil {
+		t.Fatal("setting on: the local delete must reach Termix")
+	}
+	// deleted on Termix -> deleted locally
+	c := d.FindKind(vault.KindCredential, "deploy")
+	delete(f.creds, c.TermixID)
+	run(t, d, f, Options{Account: acctA, Prune: true})
+	if d.FindKind(vault.KindCredential, "deploy") != nil {
+		t.Fatal("a credential deleted on Termix must be deleted locally")
+	}
+}
+
+// Links belong to an account: pointing the vault at another server never
+// updates or deletes objects there through old ids.
+func TestLinksAreBoundToAccount(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{Account: acctA})
+	for _, e := range d.Entries {
+		if e.TermixID != 0 && e.TermixAccount != acctA {
+			t.Fatalf("link without account: %+v", e)
+		}
+	}
+	web := d.FindKind(vault.KindHost, "web")
+	d.Delete(web.ID) // a tombstone with an id from server A
+
+	// server B happens to use the same ids for unrelated things
+	b := newFake()
+	for id := range f.creds {
+		b.creds[id] = Obj{"id": float64(id), "name": "unrelated-cred", "authType": "password", "updatedAt": stamp()}
+	}
+	for id := range f.hosts {
+		b.hosts[id] = Obj{"id": float64(id), "name": "unrelated-host", "ip": "192.0.2.1", "port": float64(22), "updatedAt": stamp()}
+	}
+	b.next = 100
+	run(t, d, b, Options{Account: acctB, Prune: true})
+	for id, h := range b.hosts {
+		if id < 100 && h.Str("name") != "unrelated-host" {
+			t.Fatalf("an unrelated host on B was changed through an old id: %+v", h)
+		}
+	}
+	for id := range f.hosts {
+		if b.hosts[id] == nil {
+			t.Fatalf("host %d on B was deleted through a tombstone from A", id)
+		}
+	}
+	for id, c := range b.creds {
+		if id < 100 && c.Str("name") != "unrelated-cred" {
+			t.Fatalf("an unrelated credential on B was changed: %+v", c)
+		}
+	}
+	if dep := d.FindKind(vault.KindCredential, "deploy"); dep.TermixAccount != acctB || dep.TermixID < 100 {
+		t.Fatalf("the credential must be created on B and linked there: %+v", dep)
+	}
+}
+
+// Links from before accounts were recorded adopt the account being synced.
+func TestLegacyLinksAdoptAccount(t *testing.T) {
+	d, f := setup(t)
+	run(t, d, f, Options{})
+	for _, e := range d.Entries {
+		e.TermixAccount = ""
+	}
+	if r := run(t, d, f, Options{Account: acctA}); len(r.Actions) != 0 {
+		t.Fatalf("adopting must not change anything on Termix: %s", verbs(r))
+	}
+	if c := d.FindKind(vault.KindCredential, "deploy"); c.TermixAccount != acctA || c.TermixID == 0 {
+		t.Fatalf("not adopted: %+v", c)
+	}
+}
+
+// If Termix suddenly lacks most linked entries (wiped database, wrong
+// server), nothing is deleted locally unless forced.
+func TestMassDeletionGuard(t *testing.T) {
+	d, f := setup(t)
+	c := d.FindKind(vault.KindCredential, "deploy")
+	for i := 0; i < 5; i++ {
+		d.Put(&vault.Entry{ID: fmt.Sprintf("x%d", i), Kind: vault.KindHost, Name: fmt.Sprintf("h%d", i), Hostname: fmt.Sprintf("10.1.0.%d", i), CredentialID: c.ID})
+	}
+	run(t, d, f, Options{Account: acctA})
+	f.hosts = map[int]Obj{} // Termix lost all hosts
+	r := run(t, d, f, Options{Account: acctA, Prune: true})
+	if len(d.Live(vault.KindHost)) != 7 || !strings.Contains(fmt.Sprint(r.Actions), "missing on Termix") {
+		t.Fatalf("mass deletion applied: %d hosts left, %s", len(d.Live(vault.KindHost)), verbs(r))
+	}
+	run(t, d, f, Options{Account: acctA, Prune: true, Force: true})
+	if n := len(d.Live(vault.KindHost)); n != 1 { // only the pattern-only host, never linked
+		t.Fatalf("forced: %d hosts left", n)
+	}
+}

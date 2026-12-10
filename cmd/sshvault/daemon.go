@@ -13,6 +13,7 @@ import (
 	"github.com/hatsuraide/sshvault/internal/keyring"
 	"github.com/hatsuraide/sshvault/internal/settings"
 	"github.com/hatsuraide/sshvault/internal/sshconfig"
+	"github.com/hatsuraide/sshvault/internal/termix"
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
@@ -75,7 +76,7 @@ func runUnlock() error {
 
 // daemonSync is one unattended Termix sync (no prompts: a 2FA account must use an API key).
 func daemonSync(cfg settings.Settings, st *vault.Store) (string, *vault.Store, error) {
-	res, next, err := app.RunSync(st, cfg, false, false, cfg.Termix.Direction, nil)
+	res, next, err := app.RunSync(st, cfg, termix.Options{Prune: cfg.Termix.SyncDeletions}, nil)
 	if err != nil {
 		return "", nil, err
 	}

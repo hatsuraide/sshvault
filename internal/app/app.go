@@ -55,7 +55,9 @@ func Unlock(cfg settings.Settings, pass string) (warnings []string, keys int, da
 	return warnings, 0, false
 }
 
-func TermixAccount(t settings.Termix) string { return t.URL + "|" + t.Username }
+func TermixAccount(t settings.Termix) string {
+	return strings.TrimRight(t.URL, "/") + "|" + t.Username
+}
 
 // TermixSecret returns (password, apiKey) from env or the keyring.
 func TermixSecret(t settings.Termix) (string, string) {
@@ -106,7 +108,8 @@ func SaveTermixSecret(t settings.Termix, secret string, totp func() (string, err
 // that share st with other goroutines never race with it), merges in whatever
 // is on disk, and saves the result if anything changed. The returned store is
 // the one to use afterwards (nil on error).
-func RunSync(st *vault.Store, cfg settings.Settings, dryRun, prune bool, direction string, totp func() (string, error)) (*termix.Result, *vault.Store, error) {
+// o.Direction "" means the configured one; o.Account is filled in here.
+func RunSync(st *vault.Store, cfg settings.Settings, o termix.Options, totp func() (string, error)) (*termix.Result, *vault.Store, error) {
 	if !cfg.Termix.Enabled {
 		return nil, nil, fmt.Errorf("termix sync is disabled")
 	}
@@ -114,18 +117,19 @@ func RunSync(st *vault.Store, cfg settings.Settings, dryRun, prune bool, directi
 	if err != nil {
 		return nil, nil, err
 	}
-	if direction == "" {
-		direction = cfg.Termix.Direction
+	if o.Direction == "" {
+		o.Direction = cfg.Termix.Direction
 	}
+	o.Account = TermixAccount(cfg.Termix)
 	work := &vault.Store{Path: st.Path, Passphrase: st.Passphrase, Doc: st.Doc.Clone()}
 	if err := work.Refresh(); err != nil { // start from the newest on-disk state
 		return nil, nil, err
 	}
-	res, err := termix.Sync(work.Doc, c, termix.Options{DryRun: dryRun, Prune: prune, Direction: direction})
+	res, err := termix.Sync(work.Doc, c, o)
 	if err != nil {
 		return nil, nil, err
 	}
-	if dryRun {
+	if o.DryRun {
 		return res, st, nil // nothing was applied
 	}
 	if res.Changed {

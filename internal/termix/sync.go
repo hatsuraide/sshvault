@@ -30,7 +30,11 @@ type Remote interface {
 type Options struct {
 	DryRun    bool
 	Prune     bool   // propagate deletions (tombstones <-> remote deletes)
+	Force     bool   // apply local deletions even when Termix suddenly lacks most entries
 	Direction string // two-way (default) | push | pull
+	// Account identifies the Termix server and user (URL|user). Links made for
+	// another account are ignored, so ids are never used on the wrong server.
+	Account string
 }
 
 type Action struct{ Kind, Verb, Name, Detail string }
@@ -70,6 +74,8 @@ type syncer struct {
 	pull bool
 	res  *Result
 
+	keepCreds, keepHosts bool // too many linked entries gone on Termix: no local deletes
+
 	credRID map[string]int // vault credential ID -> Termix credential id
 	hostRID map[string]int // vault host ID -> Termix host id
 	rhosts  map[int]Obj
@@ -97,6 +103,7 @@ func Sync(doc *vault.Document, r Remote, o Options) (*Result, error) {
 	if !o.DryRun && doc.DropDangling() {
 		s.res.Changed = true // references to deleted entries were cleared
 	}
+	s.bindAccount()
 	s.credentials(creds, ssh)
 	s.hosts(ssh)
 	if !o.DryRun { // hosts created or edited above: look again so sudo passwords follow in the same run
@@ -110,6 +117,7 @@ func Sync(doc *vault.Document, r Remote, o Options) (*Result, error) {
 		}
 	}
 	s.sudo(ssh)
+	s.stampAccount()
 	return s.res, nil
 }
 
@@ -225,6 +233,7 @@ func (s *syncer) credentials(rcreds, rhosts []Obj) {
 	for _, c := range rcreds {
 		byID[c.ID()] = c
 	}
+	s.keepCreds = s.guard(vault.KindCredential, "credentials", func(id int) bool { return byID[id] != nil })
 	taken := map[int]bool{}
 	live := s.doc.Live(vault.KindCredential)
 	for _, e := range live { // link by stored id
@@ -257,7 +266,7 @@ func (s *syncer) credentials(rcreds, rhosts []Obj) {
 				id := e.TermixID
 				s.act("credential", "delete remote", e.Name, "deleted locally", func() error { return s.r.DeleteCredential(id) })
 			} else {
-				s.act("credential", "keep remote", e.Name, "deleted locally; use --prune to delete on Termix", nil)
+				s.act("credential", "keep remote", e.Name, "deleted locally; deletion sync is off", nil)
 			}
 		}
 	}
@@ -330,14 +339,77 @@ func (s *syncer) credentials(rcreds, rhosts []Obj) {
 	}
 }
 
+// bindAccount makes sure every Termix id in the vault belongs to the account
+// being synced. Links from before accounts were recorded adopt this account;
+// links to another account are dropped (in this copy of the document), so
+// those entries are matched afresh instead of touching unrelated objects.
+func (s *syncer) bindAccount() {
+	if s.o.Account == "" {
+		return
+	}
+	for _, e := range s.doc.Entries {
+		switch {
+		case e.TermixID == 0 || e.TermixAccount == s.o.Account:
+		case e.TermixAccount == "":
+			e.TermixAccount = s.o.Account
+			s.res.Changed = !s.o.DryRun || s.res.Changed
+		default:
+			e.TermixID, e.TermixAccount, e.SyncBase, e.SudoBase = 0, "", "", ""
+			s.res.Changed = !s.o.DryRun || s.res.Changed
+		}
+	}
+}
+
+// stampAccount records the account on links made during this sync.
+func (s *syncer) stampAccount() {
+	if s.o.Account == "" || s.o.DryRun {
+		return
+	}
+	for _, e := range s.doc.Entries {
+		if e.TermixID != 0 && e.TermixAccount != s.o.Account {
+			e.TermixAccount = s.o.Account
+			s.res.Changed = true
+		}
+	}
+}
+
+// massGone reports whether Termix lacks so many of the linked entries of a
+// kind that deleting them locally is more likely a wiped or wrong server than
+// real deletions. Then nothing is deleted unless Force (sync --prune).
+func (s *syncer) massGone(kind vault.Kind, exists func(int) bool) (gone int, refuse bool) {
+	linked := 0
+	for _, e := range s.doc.Live(kind) {
+		if e.TermixID != 0 {
+			linked++
+			if !exists(e.TermixID) {
+				gone++
+			}
+		}
+	}
+	return gone, !s.o.Force && gone > 3 && gone*2 > linked
+}
+
+// guard applies massGone when deletions would be pulled, and says so.
+func (s *syncer) guard(kind vault.Kind, plural string, exists func(int) bool) bool {
+	if !s.o.Prune || !s.pull {
+		return false
+	}
+	gone, refuse := s.massGone(kind, exists)
+	if refuse {
+		s.res.Actions = append(s.res.Actions, Action{string(kind), "warn", "",
+			fmt.Sprintf("%d linked %s are missing on Termix: not deleted here (sshvault sync --prune deletes them)", gone, plural)})
+	}
+	return refuse
+}
+
 // credUnlinked handles a vault credential with no counterpart on Termix.
 func (s *syncer) credUnlinked(e *vault.Entry) {
 	if e.TermixID != 0 { // was linked, remote gone
-		if s.o.Prune && s.pull {
+		if s.o.Prune && s.pull && !s.keepCreds {
 			s.act("credential", "delete local", e.Name, "deleted on Termix", nil)
 			s.local(func() { s.doc.Delete(e.ID) })
-		} else {
-			s.act("credential", "skip", e.Name, "deleted on Termix; use --prune to delete here", nil)
+		} else if !s.keepCreds {
+			s.act("credential", "skip", e.Name, "deleted on Termix; deletion sync is off", nil)
 		}
 		return
 	}
@@ -571,6 +643,7 @@ func (s *syncer) hosts(rhosts []Obj) {
 		byID[h.ID()] = h
 		s.rhosts[h.ID()] = h
 	}
+	s.keepHosts = s.guard(vault.KindHost, "hosts", func(id int) bool { return byID[id] != nil })
 	taken := map[int]bool{}
 	live := s.doc.Live(vault.KindHost)
 	for _, e := range live {
@@ -616,7 +689,7 @@ func (s *syncer) hosts(rhosts []Obj) {
 			id := e.TermixID
 			s.act("host", "delete remote", e.Name, "deleted locally", func() error { return s.r.DeleteHost(id) })
 		} else {
-			s.act("host", "keep remote", e.Name, "deleted locally; use --prune to delete on Termix", nil)
+			s.act("host", "keep remote", e.Name, "deleted locally; deletion sync is off", nil)
 		}
 	}
 
@@ -626,11 +699,11 @@ func (s *syncer) hosts(rhosts []Obj) {
 			continue
 		}
 		if e.TermixID != 0 { // was linked, remote gone
-			if s.o.Prune && s.pull {
+			if s.o.Prune && s.pull && !s.keepHosts {
 				s.act("host", "delete local", e.Name, "deleted on Termix", nil)
 				s.local(func() { s.doc.Delete(e.ID) })
-			} else {
-				s.act("host", "skip", e.Name, "deleted on Termix; use --prune to delete here", nil)
+			} else if !s.keepHosts {
+				s.act("host", "skip", e.Name, "deleted on Termix; deletion sync is off", nil)
 			}
 			continue
 		}
