@@ -126,6 +126,10 @@ var commands = []cmdHelp{
 		usage: []string{"uninstall [--restore-agent]"},
 		about: "The vault is kept.",
 		opts:  [][2]string{{"--restore-agent", "re-enable the stock ssh-agent"}}},
+	{name: "update", group: "Setup", summary: "Update to the newest release",
+		usage: []string{"update [--check]"},
+		about: "The daemon also does this by itself unless autoUpdate is off in the settings.",
+		opts:  [][2]string{{"--check", "only tell whether an update is available"}}},
 	{name: "daemon", group: "Setup", summary: "Run the daemon in the foreground",
 		usage: []string{"daemon"}},
 }

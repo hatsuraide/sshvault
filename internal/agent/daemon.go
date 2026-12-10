@@ -56,7 +56,13 @@ type Daemon struct {
 	syncNow      chan struct{}
 	lastSync     time.Time
 	lastSyncErr  string
+
+	Version    string // reported in status
+	updateNote string // last auto-update result, reported in status
 }
+
+// SetUpdateNote records the outcome of the last update check for status.
+func (d *Daemon) SetUpdateNote(s string) { d.mu.Lock(); d.updateNote = s; d.mu.Unlock() }
 
 func New(cfg settings.Settings) *Daemon {
 	return &Daemon{cfg: cfg, pushed: map[string]ssh.PublicKey{}, syncNow: make(chan struct{}, 1)}
@@ -522,6 +528,8 @@ type CtlResp struct {
 
 	LastSync string `json:"lastSync,omitempty"`
 	SyncErr  string `json:"syncError,omitempty"`
+	Version  string `json:"version,omitempty"`
+	Update   string `json:"update,omitempty"`
 }
 
 func (d *Daemon) serveCtl(l net.Listener) {
@@ -576,6 +584,7 @@ func (d *Daemon) serveCtl(l net.Listener) {
 				resp.LastSync = d.lastSync.Format(time.RFC3339)
 			}
 			resp.SyncErr = d.lastSyncErr
+			resp.Version, resp.Update = d.Version, d.updateNote
 			d.mu.Unlock()
 			_ = json.NewEncoder(c).Encode(resp)
 		}()

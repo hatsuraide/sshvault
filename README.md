@@ -53,5 +53,7 @@ For unattended sync, use an account without 2FA or a full-scope API key. A read-
 - With keyring unlock on, your unlocked desktop session can open the vault.
 - Revealing, copying or exporting a secret puts it in plain text where you sent it.
   The TUI clears copied secrets from the clipboard after 30 s.
+- The daemon updates itself to new releases. Turn it off with Auto-update on the Settings tab,
+  update by hand with `sshvault update`.
 - Settings live in `~/.config/sshvault/settings.json`. Change them in the TUI.
   Move the vault with `m` on the Settings tab or with `sshvault move-vault <path>`.

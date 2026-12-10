@@ -22,6 +22,9 @@ import (
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
+// Version is the running sshvault version (set by main).
+var Version = "dev"
+
 type tab int
 
 const (
@@ -249,6 +252,7 @@ func settingsForm(cfg settings.Settings) *form {
 		textField("socket", "Agent socket", "SSH_AUTH_SOCK", tildify(cfg.Agent.Socket)),
 		textField("pushTarget", "Push target socket", "", tildify(cfg.Agent.PushTarget)),
 		choiceField("keyring", "Unlock via keyring", "Unlocks the daemon at login", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
+		choiceField("autoUpdate", "Auto-update", "The daemon installs new releases", []string{"yes", "no"}, yesNo(cfg.AutoUpdate)),
 		textField("sshConfig", "ssh config output", "", tildify(cfg.SSHConfigPath)))
 }
 
@@ -553,6 +557,7 @@ func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	c := m.cfg
 	c.Agent.Mode, c.Agent.Socket, c.Agent.PushTarget = f.get("agentMode"), expand(f.get("socket")), expand(f.get("pushTarget"))
 	c.KeyringUnlock, c.SSHConfigPath = f.get("keyring") == "yes", expand(f.get("sshConfig"))
+	c.AutoUpdate = f.get("autoUpdate") == "yes"
 	if c.Agent.Socket == "" || c.SSHConfigPath == "" {
 		return m.fail(fmt.Errorf("agent socket and ssh config path cannot be empty"))
 	}
@@ -908,6 +913,14 @@ func (m model) viewStatus() string {
 	} else {
 		row("Termix", cDim.Render("off"), "", 3)
 	}
+	ver, verNote := Version, ""
+	if m.status != nil && m.status.Version != "" && m.status.Version != Version {
+		verNote = "daemon runs " + m.status.Version + ", reopen the TUI"
+	}
+	if m.status != nil && m.status.Update != "" {
+		verNote = m.status.Update
+	}
+	row("Version", cDim.Render(ver), verNote, len(ver))
 	var card []string
 	if hint != "" {
 		card = append(card, cLabel.Render(pad("next step", 12))+hint)
@@ -1092,6 +1105,11 @@ func (m model) viewSettings() string {
 		row("Keyring unlock", cOK.Render("on"), "unlocks at login", 2)
 	} else {
 		row("Keyring unlock", cDim.Render("off"), "", 3)
+	}
+	if c.AutoUpdate {
+		row("Auto-update", cOK.Render("on"), "", 2)
+	} else {
+		row("Auto-update", cDim.Render("off"), "sshvault update", 3)
 	}
 	switch _, err := os.Stat(c.SSHConfigPath); {
 	case err != nil:

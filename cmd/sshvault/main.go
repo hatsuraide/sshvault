@@ -26,6 +26,7 @@ func runTUI() error {
 	if err != nil {
 		return err
 	}
+	tui.Version = version
 	return tui.Run(cfg)
 }
 
@@ -46,6 +47,8 @@ func run(args []string) error {
 	case "version", "--version", "-v":
 		fmt.Println("sshvault", version)
 		return nil
+	case "update":
+		return runUpdate(args[1:])
 	case "tui":
 		return runTUI()
 	case "help", "--help", "-h":

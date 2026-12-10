@@ -141,3 +141,16 @@ func TestHelpCoversCommandsAndFits(t *testing.T) {
 		t.Error("help for an unknown command must fail")
 	}
 }
+
+func TestUpdateRules(t *testing.T) {
+	if !restartAllowed(true, false) || !restartAllowed(false, true) || restartAllowed(false, false) {
+		t.Fatal("an unlocked daemon that cannot unlock itself must not be restarted")
+	}
+	isolate(t)
+	if err := runUpdate(nil); err == nil || !strings.Contains(err.Error(), "development build") {
+		t.Fatalf("dev build update: %v", err)
+	}
+	if cfg, _ := settings.Load(); !cfg.AutoUpdate {
+		t.Fatal("auto-update must default to on for an existing settings.json without the key")
+	}
+}

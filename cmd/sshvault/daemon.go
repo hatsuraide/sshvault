@@ -32,6 +32,8 @@ func runDaemon() error {
 		d.SyncInterval = time.Duration(cfg.Termix.IntervalSeconds) * time.Second
 		d.SyncFunc = func(st *vault.Store) (string, *vault.Store, error) { return daemonSync(cfg, st) }
 	}
+	d.Version = version
+	go autoUpdateLoop(d)
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	go func() {

@@ -27,4 +27,4 @@ Single Go binary (no cgo): encrypted vault file + ssh-agent daemon + ssh config 
 - API keys: only `scopes: ["full"]` can write; omitted scopes = read-only.
 
 ## Release
-Publishing a GitHub release runs `.github/workflows/release.yml`, which builds `sshvault-linux-{amd64,arm64}` and uploads them. The version comes from the tag via `-X main.version`.
+Publishing a GitHub release runs `.github/workflows/release.yml`, which builds `sshvault-linux-{amd64,arm64}` and uploads them. The version comes from the tag via `-X main.version`. Each binary gets a `.sha256` next to it. Installed daemons poll the latest release (`internal/update`) and replace themselves unless `autoUpdate` is off, so a published release reaches users within hours; development builds (non `X.Y.Z` versions) never update.

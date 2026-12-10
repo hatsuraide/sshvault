@@ -28,6 +28,7 @@ type Settings struct {
 	KeyringUnlock bool   `json:"keyringUnlock"`
 	SSHConfigPath string `json:"sshConfigPath"`
 	Termix        Termix `json:"termix"`
+	AutoUpdate    bool   `json:"autoUpdate"` // the daemon installs new releases by itself
 }
 
 func ConfigDir() string {
@@ -63,6 +64,7 @@ func Default() Settings {
 		KeyringUnlock: true,
 		SSHConfigPath: filepath.Join(h, ".ssh", "config.d", "sshvault.conf"),
 		Termix:        Termix{Direction: "two-way", IntervalSeconds: 300},
+		AutoUpdate:    true,
 	}
 }
 
