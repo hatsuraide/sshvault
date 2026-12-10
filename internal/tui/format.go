@@ -2,6 +2,8 @@ package tui
 
 import (
 	"fmt"
+
+	"github.com/charmbracelet/lipgloss"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,4 +97,26 @@ func sshConfigIncluded(generated string) bool {
 		}
 	}
 	return false
+}
+
+// hang wraps text to width with prefix on the first line and the following
+// lines indented below it (by extra more columns, for text that sits after a
+// label printed by the caller).
+func hang(prefix, text string, width int, st lipgloss.Style, extra ...int) string {
+	ind := lipgloss.Width(prefix)
+	lead := 0
+	if len(extra) > 0 {
+		lead = extra[0]
+	}
+	w := max(20, width-ind-lead-1)
+	lines := strings.Split(lipgloss.NewStyle().Width(w).Render(text), "\n")
+	for i, ln := range lines {
+		ln = strings.TrimRight(ln, " ")
+		if i == 0 {
+			lines[i] = st.Render(prefix + ln)
+		} else {
+			lines[i] = strings.Repeat(" ", ind+lead) + st.Render(ln)
+		}
+	}
+	return strings.Join(lines, "\n")
 }

@@ -43,6 +43,19 @@ func (a Action) String() string {
 	return s
 }
 
+// Failed summarizes the errors: the error itself when there is one,
+// otherwise the count and the first one (nil when nothing failed).
+func (r *Result) Failed() error {
+	switch n := len(r.Errors); n {
+	case 0:
+		return nil
+	case 1:
+		return r.Errors[0]
+	default:
+		return fmt.Errorf("%d operations failed, first: %w", n, r.Errors[0])
+	}
+}
+
 type Result struct {
 	Actions []Action
 	Errors  []error
@@ -106,7 +119,11 @@ func (s *syncer) act(kind, verb, name, detail string, fn func() error) {
 		return
 	}
 	if err := fn(); err != nil {
-		s.res.Errors = append(s.res.Errors, fmt.Errorf("%s %s %q: %w", verb, kind, name, err))
+		why := ""
+		if detail != "" {
+			why = " (" + detail + ")"
+		}
+		s.res.Errors = append(s.res.Errors, fmt.Errorf("%s %s %q%s: %w", verb, kind, name, why, err))
 	}
 }
 

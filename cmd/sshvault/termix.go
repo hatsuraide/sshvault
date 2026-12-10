@@ -123,7 +123,7 @@ func runSync(args []string) error {
 		return err
 	}
 	if res != nil && len(res.Errors) > 0 {
-		return fmt.Errorf("%d operations failed", len(res.Errors))
+		return fmt.Errorf("%d of %d operations failed", len(res.Errors), len(res.Actions))
 	}
 	return nil
 }

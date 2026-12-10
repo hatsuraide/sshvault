@@ -74,6 +74,18 @@ type model struct {
 	syncDry bool
 }
 
+// restartDaemon applies changed settings to the running daemon (replaced in tests).
+var restartDaemon = app.RestartDaemon
+
+// daemonSyncNow asks the running daemon to sync now (replaced in tests).
+var daemonSyncNow = func(cfg settings.Settings) error { _, err := agent.Ctl(cfg.Agent.Socket, "sync", ""); return err }
+
+type restartedMsg struct {
+	what      string // "settings" / "Termix connection"
+	restarted bool
+	err       error
+}
+
 type tickMsg time.Time
 type statusMsg struct {
 	r   *agent.CtlResp
@@ -290,6 +302,16 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.status, m.statusErr = nil, msg.err.Error()
 		}
+	case restartedMsg:
+		switch {
+		case msg.err != nil:
+			m.err = msg.what + " saved, but " + msg.err.Error()
+		case msg.restarted:
+			m.notice = msg.what + " saved, daemon restarted"
+		default:
+			m.notice = msg.what + " saved"
+		}
+		return m, fetchStatus(m.cfg)
 	case clipClearMsg:
 		if int(msg) == m.clipSeq { // nothing newer was copied meanwhile
 			_ = clipboardWrite("")
@@ -302,7 +324,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.err = msg.err.Error()
 		} else if msg.res != nil && len(msg.res.Errors) > 0 {
-			m.err = fmt.Sprintf("%d operations failed: %v", len(msg.res.Errors), msg.res.Errors[0])
+			m.err = fmt.Sprintf("%d of %d changes failed (listed above)", len(msg.res.Errors), len(msg.res.Actions))
 		} else {
 			m.notice = "sync finished"
 		}
@@ -568,9 +590,27 @@ func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	if err := c.Save(); err != nil {
 		return m.fail(err)
 	}
+	old := m.cfg
 	m.cfg, m.form, m.err = c, nil, ""
-	m.notice = "settings saved — restart the daemon to apply: systemctl --user restart sshvault"
-	return m, nil
+	return m.apply("settings", old != c)
+}
+
+// apply puts saved settings into effect: the daemon reads them at start, so
+// it is restarted (and unlocked again) when something changed.
+func (m model) apply(what string, changed bool) (tea.Model, tea.Cmd) {
+	if !changed {
+		m.notice = what + " saved"
+		return m, nil
+	}
+	m.notice = what + " saved, restarting the daemon…"
+	cfg, pass := m.cfg, ""
+	if m.st != nil {
+		pass = m.st.Passphrase
+	}
+	return m, func() tea.Msg {
+		ok, err := restartDaemon(cfg, pass)
+		return restartedMsg{what, ok, err}
+	}
 }
 
 func (m model) submitTermix() (tea.Model, tea.Cmd) {
@@ -585,7 +625,8 @@ func (m model) submitTermix() (tea.Model, tea.Cmd) {
 	if c.Termix.Enabled && (c.Termix.URL == "" || c.Termix.Username == "") {
 		return m.fail(fmt.Errorf("Termix sync needs a URL and a username"))
 	}
-	if sec := f.getRaw("tSecret"); sec != "" {
+	sec := f.getRaw("tSecret")
+	if sec != "" {
 		if err := app.SaveTermixSecret(c.Termix, sec, nil); err != nil {
 			return m.fail(err)
 		}
@@ -593,12 +634,22 @@ func (m model) submitTermix() (tea.Model, tea.Cmd) {
 	if err := c.Save(); err != nil {
 		return m.fail(err)
 	}
+	old := m.cfg
 	m.cfg, m.form, m.err = c, nil, ""
-	m.notice = "Termix connection saved — restart the daemon to apply: systemctl --user restart sshvault"
 	if app.InsecureURL(c.Termix.URL) {
 		m.err = "warning: the Termix URL uses plain http; use https"
 	}
-	return m, nil
+	if old == c && sec != "" && c.Termix.Enabled {
+		// only the password / API key changed: the daemon reads it from the
+		// keyring on every sync, so no restart is needed; sync right away
+		if err := daemonSyncNow(c); err == nil {
+			m.notice = "Termix secret saved, syncing now"
+			return m, fetchStatus(c)
+		}
+		m.notice = "Termix secret saved"
+		return m, nil
+	}
+	return m.apply("Termix connection", old != c)
 }
 
 // ---------- main-screen keys ----------
@@ -805,10 +856,10 @@ func (m model) View() string {
 	if m.form != nil {
 		body := cBox.Render(m.form.view(m.w))
 		if m.err != "" {
-			body += "\n" + cErr.Render("✗ "+m.err)
+			body += "\n" + hang("✗ ", m.err, m.w, cErr)
 		}
 		if m.notice != "" {
-			body += "\n" + cOK.Render(m.notice)
+			body += "\n" + hang("", m.notice, m.w, cOK)
 		}
 		return body + "\n"
 	}
@@ -843,10 +894,10 @@ func (m model) View() string {
 		b.WriteString(cErr.Render(fmt.Sprintf("Delete %q? (y = yes, any other key = no)", name)) + "\n")
 	}
 	if m.err != "" {
-		b.WriteString(cErr.Render("✗ "+m.err) + "\n")
+		b.WriteString(hang("✗ ", m.err, m.w, cErr) + "\n")
 	}
 	if m.notice != "" {
-		b.WriteString(cOK.Render("✓ "+m.notice) + "\n")
+		b.WriteString(hang("✓ ", m.notice, m.w, cOK) + "\n")
 	}
 	b.WriteString(cDim.Render(m.footer()))
 	return b.String()
@@ -935,7 +986,7 @@ func (m model) viewStatus() string {
 			card = append(card, cLabel.Render(pad("last sync", 12))+humanTime(m.status.LastSync, time.Now()))
 		}
 		if m.status.SyncErr != "" {
-			card = append(card, cLabel.Render(pad("sync error", 12))+cErr.Render(trunc(m.status.SyncErr, max(20, m.w-20))))
+			card = append(card, cLabel.Render(pad("sync error", 12))+hang("", m.status.SyncErr, max(30, m.w-16), cErr, 12))
 		}
 	}
 	if len(card) > 0 {
@@ -1174,6 +1225,9 @@ func (m model) viewSync() string {
 			break
 		}
 		b.WriteString("  " + a.String() + "\n")
+	}
+	for _, e := range m.syncRes.Errors {
+		b.WriteString(hang("  ✗ ", e.Error(), m.w, cErr) + "\n")
 	}
 	return b.String()
 }
