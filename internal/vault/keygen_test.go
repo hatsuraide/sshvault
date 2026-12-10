@@ -60,3 +60,30 @@ func TestNormalizeKeyType(t *testing.T) {
 		t.Fatal("unknown type accepted")
 	}
 }
+
+// ParseRawKey uses a stored passphrase only when the key needs one: Termix can
+// hand back a keyPassword together with an unencrypted key.
+func TestParseRawKeyIgnoresStalePassphrase(t *testing.T) {
+	plain, _ := GenerateKey("ed25519", "", "")
+	enc, _ := GenerateKey("ed25519", "", "right")
+	for _, c := range []struct {
+		name  string
+		raw   []byte
+		pass  string
+		valid bool
+	}{
+		{"plain key, no passphrase", plain, "", true},
+		{"plain key, stale passphrase", plain, "bogus", true},
+		{"encrypted key, right passphrase", enc, "right", true},
+		{"encrypted key, wrong passphrase", enc, "wrong", false},
+		{"encrypted key, no passphrase", enc, "", false},
+	} {
+		if _, err := ParseRawKey(c.raw, c.pass); (err == nil) != c.valid {
+			t.Errorf("%s: err %v", c.name, err)
+		}
+	}
+	// PublicFromPrivate stays strict: the TUI uses it to reject a wrong passphrase
+	if _, err := PublicFromPrivate(plain, "bogus"); err == nil {
+		t.Error("PublicFromPrivate must reject a passphrase on a plain key")
+	}
+}

@@ -2,6 +2,7 @@ package vault
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -22,6 +23,19 @@ func PublicFromPrivate(raw []byte, passphrase string) (string, error) {
 		return "", fmt.Errorf("parse private key: %w", err)
 	}
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(signer.PublicKey()))), nil
+}
+
+// ParseRawKey parses a private key for use, applying passphrase only when the
+// key is actually encrypted. A stored passphrase on an unencrypted key (Termix
+// can hand one back with a plain key) is ignored instead of failing with
+// "ssh: key is not password protected".
+func ParseRawKey(raw []byte, passphrase string) (any, error) {
+	key, err := ssh.ParseRawPrivateKey(raw)
+	var missing *ssh.PassphraseMissingError
+	if errors.As(err, &missing) && passphrase != "" {
+		return ssh.ParseRawPrivateKeyWithPassphrase(raw, []byte(passphrase))
+	}
+	return key, err
 }
 
 // SamePublic reports whether two authorized_keys lines hold the same key.
