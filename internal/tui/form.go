@@ -19,7 +19,17 @@ type field struct {
 	summarize        bool   // long values render as "N characters" instead of their tail
 	clearable        string // non-empty: ctrl+r marks the stored value for removal; text of the button
 	cleared          bool
+	genButton        bool // ctrl+g switches the form to generating a new key instead of this value
+	genOnly          bool // shown only while generating
 }
+
+// generator gives a field the "ctrl+g generate" button.
+func (f field) generator() field { f.genButton = true; return f }
+
+// forGenerate shows a field only while a new key is being generated.
+func (f field) forGenerate() field { f.genOnly = true; return f }
+
+func placeholder(f field, p string) field { f.in.Placeholder = p; return f }
 
 // onlyFor marks a field as relevant for one credential type only.
 func (f field) onlyFor(typ string) field { f.when = typ; return f }
@@ -98,6 +108,8 @@ type form struct {
 	initial []string // values when opened, to detect unsaved changes
 	asking  bool     // "discard changes?" is shown
 
+	generating bool // ctrl+g on the private key: a new key is generated on save
+
 	picking    bool // the list of the focused choice field is open
 	pickFilter string
 	pickIdx    int // index into the filtered list
@@ -114,6 +126,9 @@ func (f *form) typ() string {
 }
 
 func (f *form) visible(i int) bool {
+	if f.fields[i].genOnly && !f.generating {
+		return false
+	}
 	w := f.fields[i].when
 	return w == "" || w == f.typ()
 }
@@ -163,6 +178,9 @@ func quickForm(title, intro string, fields ...field) *form {
 
 // dirty reports whether anything was changed since the form was opened.
 func (f *form) dirty() bool {
+	if f.generating {
+		return true
+	}
 	for i, fl := range f.fields {
 		if fl.cleared || fl.raw() != f.initial[i] {
 			return true
@@ -303,6 +321,12 @@ func (f *form) handle(msg tea.KeyMsg) (formResult, tea.Cmd) {
 			cur.in.SetValue("")
 			return formNone, nil
 		}
+	case "ctrl+g":
+		if cur.genButton {
+			f.generating = !f.generating
+			cur.in.SetValue("")
+			return formNone, nil
+		}
 	}
 	if cur.choices != nil {
 		return formNone, nil
@@ -311,6 +335,9 @@ func (f *form) handle(msg tea.KeyMsg) (formResult, tea.Cmd) {
 	cur.in, cmd = cur.in.Update(msg)
 	if cur.in.Value() != "" {
 		cur.cleared = false // typing a new value replaces the removal
+		if cur.genButton {
+			f.generating = false // a pasted key replaces the generated one
+		}
 	}
 	return formNone, cmd
 }
@@ -354,6 +381,19 @@ func (f *form) view(width int) string {
 		if focused {
 			lab = cActive.Render(pad(fl.label, labelW))
 		}
+		btn := ""
+		if focused {
+			switch {
+			case fl.genButton && f.generating:
+				btn = " ctrl+g undo "
+			case fl.genButton:
+				btn = " ctrl+g generate "
+			case fl.clearable != "" && fl.cleared:
+				btn = " ctrl+r undo "
+			case fl.clearable != "":
+				btn = " ctrl+r " + fl.clearable + " "
+			}
+		}
 		var val string
 		switch n := len([]rune(fl.in.Value())); {
 		case fl.choices != nil:
@@ -363,20 +403,15 @@ func (f *form) view(width int) string {
 			}
 		case fl.cleared:
 			val = cErr.Render("‹ removed on save ›")
+		case fl.genButton && f.generating:
+			val = cOK.Render("‹ new key, generated on save ›")
 		case fl.summarize && n > 50:
 			val = cOK.Render(fmt.Sprintf("‹ %d characters entered ›", n)) + cDim.Render("  ctrl+u clears")
 		default:
-			fl.in.Width = valW - 2
-			if focused && fl.clearable != "" {
-				fl.in.Width = max(10, valW-len(fl.clearable)-14)
-			}
+			fl.in.Width = max(10, valW-len(btn)-3)
 			val = fl.in.View()
 		}
-		if focused && fl.clearable != "" {
-			btn := " ctrl+r " + fl.clearable + " "
-			if fl.cleared {
-				btn = " ctrl+r undo "
-			}
+		if btn != "" {
 			val = lipgloss.NewStyle().Width(max(10, valW-lipgloss.Width(btn)-1)).Render(val) + " " + cButton.Render(btn)
 		}
 		b.WriteString(lab + " " + val + "\n")

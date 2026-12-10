@@ -230,7 +230,9 @@ func credForm(e *vault.Entry) *form {
 	fs = append(fs,
 		textField("user", "Username", "", user),
 		textField("folder", "Folder", "", folder),
-		textField("keyfile", "Private key", "Paste the key or a file path."+keep, "").long().onlyFor("key"),
+		textField("keyfile", "Private key", "Paste the key or a file path."+keep, "").long().generator().onlyFor("key"),
+		choiceField("keytype", "Key type", "", vault.KeyTypes, vault.KeyTypes[0]).onlyFor("key").forGenerate(),
+		placeholder(textField("comment", "Comment", "", ""), vault.DefaultComment()).onlyFor("key").forGenerate(),
 		pp,
 		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"))
 	f := newForm(title, "", fs...)
@@ -499,8 +501,14 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 		}
 	} else {
 		e.CredType = vault.CredKey
-		if in := f.get("keyfile"); in != "" {
-			raw, err := loadKeyInput(in)
+		if in := f.get("keyfile"); in != "" || f.generating {
+			var raw []byte
+			var err error
+			if f.generating { // as if the new key had been pasted, encrypted with the passphrase field
+				raw, err = vault.GenerateKey(f.get("keytype"), f.get("comment"), f.getRaw("passphrase"))
+			} else {
+				raw, err = loadKeyInput(in)
+			}
 			if err != nil {
 				return m.fail(fmt.Errorf("private key: %w", err))
 			}
@@ -513,8 +521,17 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 				return m.fail(fmt.Errorf("internal: name clash"))
 			}
 			e.Username, e.Folder = f.get("user"), f.get("folder")
+			if f.generating {
+				c := f.get("comment")
+				if c == "" {
+					c = vault.DefaultComment()
+				}
+				e.PublicKey += " " + c // for authorized_keys; the private key holds it too
+				doc.Put(e)
+				return m.saved("credential saved with a new " + f.get("keytype") + " key")
+			}
 		} else if e.PrivateKey == "" && e.PublicKey == "" {
-			return m.fail(fmt.Errorf("paste a private key or give the path of a key file"))
+			return m.fail(fmt.Errorf("paste a private key, give the path of a key file or generate one (ctrl+g)"))
 		} else if pp := f.getRaw("passphrase"); pp != "" || f.cleared("passphrase") {
 			if e.PrivateKey != "" {
 				if _, err := vault.PublicFromPrivate([]byte(e.PrivateKey), pp); err != nil {

@@ -13,7 +13,7 @@ import (
 
 func runTermix(args []string) error {
 	if len(args) == 0 || args[0] != "setup" {
-		return fmt.Errorf("usage: termix setup --url URL --user NAME [--api-key] [--direction two-way|push|pull] [--interval SECONDS]")
+		return usageErr("termix")
 	}
 	f := parseFlags(args[1:], "api-key")
 	cfg, err := settings.Load()

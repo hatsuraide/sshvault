@@ -1,0 +1,247 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"strings"
+
+	"github.com/charmbracelet/lipgloss"
+)
+
+// cmdHelp documents one command. It drives `sshvault help`, `help <cmd>`,
+// `<cmd> --help` and the usage line of argument errors.
+type cmdHelp struct {
+	name, group, summary string
+	usage                []string    // without the leading "sshvault "
+	about                string      // optional longer explanation
+	opts                 [][2]string // flag, meaning
+	example              []string
+}
+
+var groups = []string{"Entries", "Import and export", "Vault and daemon", "Termix", "Setup"}
+
+var commands = []cmdHelp{
+	{name: "list", group: "Entries", summary: "List hosts and credentials",
+		usage: []string{"list [hosts|credentials]"}},
+	{name: "show", group: "Entries", summary: "Show one entry",
+		usage: []string{"show <name> [--secrets]"},
+		opts:  [][2]string{{"--secrets", "also print keys and passwords in plain text"}}},
+	{name: "add-host", group: "Entries", summary: "Add or update a host",
+		usage: []string{"add-host <name> <hostname> [options]"},
+		about: "Using an existing name updates that host.",
+		opts: [][2]string{
+			{"--port N", "ssh port (default 22)"},
+			{"--user U", "login user (default: the credential's username)"},
+			{"--cred NAME", "key or password to use"},
+			{"--jump HOST", "connect through another host (ProxyJump)"},
+			{"--folder F", "group, also the Termix folder"},
+			{"--pattern P", "extra Host pattern like *.lan, repeatable"},
+		},
+		example: []string{"sshvault add-host web 10.0.0.5 --port 2222 --cred deploy"}},
+	{name: "add-key", group: "Entries", summary: "Store a private key file",
+		usage: []string{"add-key <name> <keyfile> [options]"},
+		opts: [][2]string{
+			{"--passphrase P", "passphrase of an encrypted key (or $SSHVAULT_KEY_PASSPHRASE)"},
+			{"--user U", "default username"},
+			{"--folder F", "group"},
+			{"--force", "replace a different key stored under the same name"},
+		},
+		example: []string{"sshvault add-key deploy ~/.ssh/id_ed25519 --user root"}},
+	{name: "gen-key", group: "Entries", summary: "Generate a new key",
+		usage: []string{"gen-key <name> [options]"},
+		about: "Prints the public key, ready for authorized_keys. rsa means 4096 bits, ecdsa 256.",
+		opts: [][2]string{
+			{"--type T", "ed25519 (default), rsa, rsa-3072, ecdsa, ecdsa-384, ecdsa-521"},
+			{"--comment C", "key comment (default: user@host)"},
+			{"--passphrase P", "encrypt the key (or $SSHVAULT_KEY_PASSPHRASE)"},
+			{"--user U", "default username"},
+			{"--folder F", "group"},
+			{"--force", "replace the key of an existing credential"},
+		},
+		example: []string{"sshvault gen-key deploy --user root"}},
+	{name: "add-password", group: "Entries", summary: "Store a password",
+		usage: []string{"add-password <name> [--user U] [--folder F]"},
+		about: "The password is prompted (or read from stdin)."},
+	{name: "sudo-password", group: "Entries", summary: "Set a host's sudo password",
+		usage: []string{"sudo-password <host> [--clear]"},
+		about: "The password is prompted. It is never offered to ssh and syncs with the Termix host.",
+		opts:  [][2]string{{"--clear", "remove it (does not clear it on Termix)"}}},
+	{name: "rm", group: "Entries", summary: "Delete an entry",
+		usage: []string{"rm <name>"}},
+
+	{name: "import", group: "Import and export", summary: "Import keys, ssh config or ssh-envs",
+		usage: []string{
+			"import keys <file|dir>... [--passphrase P]",
+			"import ssh-config [file...]",
+			"import envs [--env-dir D] [--key-dir D]",
+		},
+		about: "ssh-config reads ~/.ssh/config and ~/.ssh/config.d/*.conf by default, with the keys they use. " +
+			"envs imports the old ~/.config/ssh-envs setup.",
+		example: []string{"sshvault import ssh-config", "sshvault import keys ~/.ssh"}},
+	{name: "export-key", group: "Import and export", summary: "Print a private key",
+		usage:   []string{"export-key <name>"},
+		example: []string{"sshvault export-key deploy > id_deploy"}},
+	{name: "sshconfig", group: "Import and export", summary: "Regenerate the ssh config",
+		usage: []string{"sshconfig [--print]"},
+		opts:  [][2]string{{"--print", "print it instead of writing ~/.ssh/config.d/sshvault.conf"}}},
+
+	{name: "init", group: "Vault and daemon", summary: "Create a new vault",
+		usage: []string{"init"}},
+	{name: "unlock", group: "Vault and daemon", summary: "Unlock the daemon",
+		usage: []string{"unlock"},
+		about: "Also caches the passphrase in the keyring, so the daemon unlocks at login."},
+	{name: "lock", group: "Vault and daemon", summary: "Lock the daemon",
+		usage: []string{"lock [--forget]"},
+		opts:  [][2]string{{"--forget", "also remove the passphrase from the keyring"}}},
+	{name: "status", group: "Vault and daemon", summary: "Show settings and state",
+		usage: []string{"status"}},
+	{name: "move-vault", group: "Vault and daemon", summary: "Move the vault file",
+		usage: []string{"move-vault <path|dir>"},
+		about: "Settings, keyring and the running daemon follow. A path ending in / is a folder. " +
+			"An existing vault with the same passphrase there is merged.",
+		example: []string{"sshvault move-vault ~/Sync/"}},
+
+	{name: "termix", group: "Termix", summary: "Connect to a Termix server",
+		usage: []string{"termix setup --url URL --user NAME [options]"},
+		about: "Verifies the login and stores the password or API key in the keyring.",
+		opts: [][2]string{
+			{"--api-key", "ask for a tmx_ API key instead of the password"},
+			{"--direction D", "two-way (default), push or pull"},
+			{"--interval S", "seconds between daemon syncs (default 300)"},
+		},
+		example: []string{"sshvault termix setup --url https://termix.example.com --user me"}},
+	{name: "sync", group: "Termix", summary: "Sync with Termix now",
+		usage: []string{"sync [options]"},
+		opts: [][2]string{
+			{"--dry-run", "show what would change"},
+			{"--prune", "also delete what was deleted on the other side"},
+			{"--direction D", "two-way, push or pull for this run"},
+		}},
+
+	{name: "install", group: "Setup", summary: "Install the binary and systemd service",
+		usage: []string{"install [--keep-old-agent]"},
+		about: "Copies itself to ~/.local/bin and takes over the standard ssh-agent socket.",
+		opts:  [][2]string{{"--keep-old-agent", "leave the stock ssh-agent units alone"}}},
+	{name: "uninstall", group: "Setup", summary: "Remove the service and binary",
+		usage: []string{"uninstall [--restore-agent]"},
+		about: "The vault is kept.",
+		opts:  [][2]string{{"--restore-agent", "re-enable the stock ssh-agent"}}},
+	{name: "daemon", group: "Setup", summary: "Run the daemon in the foreground",
+		usage: []string{"daemon"}},
+}
+
+func findHelp(name string) *cmdHelp {
+	for i := range commands {
+		if commands[i].name == name {
+			return &commands[i]
+		}
+	}
+	return nil
+}
+
+var (
+	hBold = lipgloss.NewStyle().Bold(true)
+	hCmd  = lipgloss.NewStyle().Foreground(lipgloss.Color("86"))
+	hDim  = lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
+)
+
+// printOverview is `sshvault help`: every command with one line, by group.
+func printOverview(w io.Writer) {
+	fmt.Fprintf(w, "%s %s\n", hBold.Render("sshvault"), version)
+	fmt.Fprintln(w, "SSH keys, passwords and hosts in one encrypted file.")
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "Run "+hCmd.Render("sshvault")+" without a command to open the TUI.")
+	for _, g := range groups {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, hBold.Render(g))
+		for _, c := range commands {
+			if c.group == g {
+				fmt.Fprintf(w, "  %s %s\n", hCmd.Render(pad(c.name, 15)), c.summary)
+			}
+		}
+	}
+	fmt.Fprintln(w)
+	fmt.Fprintln(w, "More about a command: "+hCmd.Render("sshvault help <command>"))
+	fmt.Fprintln(w, hDim.Render("The vault passphrase is prompted, or read from $SSHVAULT_PASSPHRASE."))
+}
+
+// printCommand is `sshvault help <cmd>`.
+func printCommand(w io.Writer, c *cmdHelp) {
+	fmt.Fprintln(w, hBold.Render(c.name)+"  "+c.summary)
+	fmt.Fprintln(w)
+	for _, u := range c.usage {
+		fmt.Fprintln(w, "  "+hCmd.Render("sshvault "+u))
+	}
+	if c.about != "" {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, wrap(c.about, 76))
+	}
+	if len(c.opts) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, hBold.Render("Options"))
+		wide := 0
+		for _, o := range c.opts {
+			wide = max(wide, len(o[0]))
+		}
+		for _, o := range c.opts {
+			fmt.Fprintf(w, "  %s  %s\n", pad(o[0], wide), o[1])
+		}
+	}
+	if len(c.example) > 0 {
+		fmt.Fprintln(w)
+		fmt.Fprintln(w, hBold.Render("Example"))
+		for _, e := range c.example {
+			fmt.Fprintln(w, "  "+e)
+		}
+	}
+}
+
+// runHelp handles `help`, `help <cmd>`.
+func runHelp(w io.Writer, args []string) error {
+	if len(args) == 0 {
+		printOverview(w)
+		return nil
+	}
+	c := findHelp(args[0])
+	if c == nil {
+		return fmt.Errorf("no command %q (see: sshvault help)", args[0])
+	}
+	printCommand(w, c)
+	return nil
+}
+
+// usageErr is the error for wrong arguments: the usage plus where to read more.
+func usageErr(name string) error {
+	c := findHelp(name)
+	if c == nil {
+		return fmt.Errorf("wrong arguments (see: sshvault help)")
+	}
+	return fmt.Errorf("usage: sshvault %s\n(more: sshvault help %s)", strings.Join(c.usage, "\n       sshvault "), name)
+}
+
+func pad(s string, n int) string {
+	if len(s) < n {
+		return s + strings.Repeat(" ", n-len(s))
+	}
+	return s
+}
+
+// wrap breaks text into lines of at most n characters at spaces.
+func wrap(text string, n int) string {
+	var out, line []string
+	width := 0
+	for _, w := range strings.Fields(text) {
+		if width > 0 && width+1+len(w) > n {
+			out = append(out, strings.Join(line, " "))
+			line, width = nil, 0
+		}
+		if width > 0 {
+			width++
+		}
+		line, width = append(line, w), width+len(w)
+	}
+	if len(line) > 0 {
+		out = append(out, strings.Join(line, " "))
+	}
+	return strings.Join(out, "\n")
+}

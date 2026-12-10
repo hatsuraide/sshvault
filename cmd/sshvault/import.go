@@ -43,13 +43,9 @@ func printReport(r *importer.Report) {
 	}
 }
 
-const importUsage = `usage: import keys <file|dir>... [--passphrase P]
-       import ssh-config [file...]          (default: ~/.ssh/config and ~/.ssh/config.d/*.conf)
-       import envs [--env-dir D] [--key-dir D]   (legacy ~/.config/ssh-envs + ~/.ssh/agentkeys)`
-
 func runImport(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf(importUsage)
+		return usageErr("import")
 	}
 	f := parseFlags(args[1:])
 	s, cfg, err := openVault()
@@ -61,7 +57,7 @@ func runImport(args []string) error {
 	switch args[0] {
 	case "keys":
 		if len(f.pos) == 0 {
-			return fmt.Errorf(importUsage)
+			return usageErr("import")
 		}
 		pass := f.get("passphrase")
 		if pass == "" {
@@ -86,7 +82,7 @@ func runImport(args []string) error {
 		}
 		rep = importer.Envs(s.Doc, ed, kd)
 	default:
-		return fmt.Errorf(importUsage)
+		return usageErr("import")
 	}
 	printReport(rep)
 	return commit(s, cfg)

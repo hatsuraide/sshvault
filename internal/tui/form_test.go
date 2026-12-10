@@ -275,3 +275,57 @@ func TestMoveVaultIntoNewFolderWithSlash(t *testing.T) {
 		t.Fatal("the current vault must stay after a refused move")
 	}
 }
+
+func TestGenerateKeyInCredentialForm(t *testing.T) {
+	m, _ := unlocked(t)
+	m.tab = tabCreds
+	m = send(m, typ("a"), typ("gen"))
+	m.form.idx = 4 // Private key
+	m.form.step(0)
+	if v := m.form.view(m.w); !strings.Contains(v, "ctrl+g generate") || strings.Contains(v, "Comment") {
+		t.Fatalf("generate button / hidden fields:\n%s", v)
+	}
+	m = send(m, key(tea.KeyCtrlG))
+	v := m.form.view(m.w)
+	if !strings.Contains(v, "generated on save") || !strings.Contains(v, "Key type") || !strings.Contains(v, "Comment") {
+		t.Fatalf("generate mode:\n%s", v)
+	}
+	// pick ecdsa 256 from the list, set a comment and a passphrase
+	m = send(m, key(tea.KeyTab), key(tea.KeyEnter), typ("ecdsa 256"), key(tea.KeyEnter))
+	m = send(m, key(tea.KeyTab), typ("ci@runner"), key(tea.KeyTab), typ("pp"), key(tea.KeyCtrlS))
+	if m.err != "" || m.form != nil {
+		t.Fatalf("save: %q", m.err)
+	}
+	e := m.st.Doc.FindKind(vault.KindCredential, "gen")
+	if e == nil || !strings.HasPrefix(e.PublicKey, "ecdsa-sha2-nistp256 ") || !strings.HasSuffix(e.PublicKey, " ci@runner") || e.Passphrase != "pp" {
+		t.Fatalf("generated credential: %+v", e)
+	}
+	if _, err := vault.PublicFromPrivate([]byte(e.PrivateKey), "pp"); err != nil {
+		t.Fatal("the private key must be encrypted with the passphrase field")
+	}
+
+	// editing: generate on top replaces the key; empty comment = user@host
+	oldPub := e.PublicKey
+	m = send(m, typ("e"))
+	m.form.idx = 3 // Private key (no Type field when editing)
+	m.form.step(0)
+	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlS))
+	e = m.st.Doc.FindKind(vault.KindCredential, "gen")
+	if m.err != "" || e.PublicKey == oldPub || !strings.HasPrefix(e.PublicKey, "ssh-ed25519 ") ||
+		!strings.HasSuffix(e.PublicKey, " "+vault.DefaultComment()) || e.Passphrase != "" {
+		t.Fatalf("regenerated: err %q, %+v", m.err, e)
+	}
+
+	// ctrl+g again undoes, and pasting a key ends generate mode
+	m = send(m, typ("e"))
+	m.form.idx = 3
+	m.form.step(0)
+	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlG))
+	if m.form.generating || m.form.dirty() {
+		t.Fatal("ctrl+g twice must undo")
+	}
+	m = send(m, key(tea.KeyCtrlG), typ("/some/path"))
+	if m.form.generating {
+		t.Fatal("typing a key must end generate mode")
+	}
+}

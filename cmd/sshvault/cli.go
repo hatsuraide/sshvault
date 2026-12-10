@@ -233,7 +233,7 @@ func dispatch(cmd string, args []string) error {
 	case "show":
 		f := parseFlags(args, "secrets")
 		if len(f.pos) != 1 {
-			return fmt.Errorf("usage: show <name> [--secrets]")
+			return usageErr("show")
 		}
 		s, _, err := openVault()
 		if err != nil {
@@ -258,7 +258,7 @@ func dispatch(cmd string, args []string) error {
 
 	case "move-vault":
 		if len(args) != 1 {
-			return fmt.Errorf("usage: move-vault <path|dir>")
+			return usageErr("move-vault")
 		}
 		s, cfg, err := openVault()
 		if err != nil {
@@ -277,7 +277,7 @@ func dispatch(cmd string, args []string) error {
 	case "sudo-password":
 		f := parseFlags(args, "clear")
 		if len(f.pos) != 1 {
-			return fmt.Errorf("usage: sudo-password <host> [--clear]   (password read from prompt or stdin)")
+			return usageErr("sudo-password")
 		}
 		s, cfg, err := openVault()
 		if err != nil {
@@ -303,7 +303,7 @@ func dispatch(cmd string, args []string) error {
 	case "add-key":
 		f := parseFlags(args, "force")
 		if len(f.pos) != 2 {
-			return fmt.Errorf("usage: add-key <name> <keyfile> [--passphrase P] [--user U] [--folder F] [--force]")
+			return usageErr("add-key")
 		}
 		raw, err := os.ReadFile(f.pos[1])
 		if err != nil {
@@ -331,10 +331,49 @@ func dispatch(cmd string, args []string) error {
 		fmt.Println("stored key", f.pos[0])
 		return commit(s, cfg)
 
+	case "gen-key":
+		f := parseFlags(args, "force")
+		if len(f.pos) != 1 {
+			return usageErr("gen-key")
+		}
+		s, cfg, err := openVault()
+		if err != nil {
+			return err
+		}
+		if old := s.Doc.FindKind(vault.KindCredential, f.pos[0]); old != nil && !f.on["force"] {
+			return fmt.Errorf("%q already exists (use --force to replace its key)", f.pos[0])
+		}
+		pass := f.get("passphrase")
+		if pass == "" {
+			pass = os.Getenv("SSHVAULT_KEY_PASSPHRASE")
+		}
+		comment := f.get("comment")
+		if comment == "" {
+			comment = vault.DefaultComment()
+		}
+		raw, err := vault.GenerateKey(f.get("type"), comment, pass)
+		if err != nil {
+			return err
+		}
+		e, err := s.Doc.UpsertKey(f.pos[0], raw, pass, true)
+		if err != nil {
+			return err
+		}
+		e.PublicKey += " " + comment
+		if u := f.get("user"); u != "" {
+			e.Username = u
+		}
+		if fo := f.get("folder"); fo != "" {
+			e.Folder = fo
+		}
+		s.Doc.Put(e)
+		fmt.Println(e.PublicKey)
+		return commit(s, cfg)
+
 	case "add-password":
 		f := parseFlags(args)
 		if len(f.pos) != 1 {
-			return fmt.Errorf("usage: add-password <name> [--user U] [--folder F]")
+			return usageErr("add-password")
 		}
 		pw, err := readSecret("Password to store: ")
 		if err != nil {
@@ -366,7 +405,7 @@ func dispatch(cmd string, args []string) error {
 	case "add-host":
 		f := parseFlags(args)
 		if len(f.pos) != 2 {
-			return fmt.Errorf("usage: add-host <name> <hostname> [--port N] [--user U] [--cred NAME] [--jump HOST] [--folder F] [--pattern P]")
+			return usageErr("add-host")
 		}
 		s, cfg, err := openVault()
 		if err != nil {
@@ -424,7 +463,7 @@ func dispatch(cmd string, args []string) error {
 
 	case "rm":
 		if len(args) != 1 {
-			return fmt.Errorf("usage: rm <name>")
+			return usageErr("rm")
 		}
 		s, cfg, err := openVault()
 		if err != nil {
@@ -438,7 +477,7 @@ func dispatch(cmd string, args []string) error {
 
 	case "export-key":
 		if len(args) != 1 {
-			return fmt.Errorf("usage: export-key <name>")
+			return usageErr("export-key")
 		}
 		s, _, err := openVault()
 		if err != nil {

@@ -91,3 +91,53 @@ func TestRemovingCredentialClearsHostReference(t *testing.T) {
 		t.Fatal("ssh config not regenerated")
 	}
 }
+
+func TestGenKey(t *testing.T) {
+	cfg := isolate(t)
+	if err := dispatch("gen-key", []string{"deploy", "--type", "rsa-3072", "--comment", "ci@box", "--user", "root"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatch("gen-key", []string{"deploy"}); err == nil || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("existing name must need --force: %v", err)
+	}
+	st, _ := vault.Open(cfg.VaultPath, "pw")
+	e := st.Doc.FindKind(vault.KindCredential, "deploy")
+	if e == nil || !strings.HasPrefix(e.PublicKey, "ssh-rsa ") || !strings.HasSuffix(e.PublicKey, " ci@box") || e.Username != "root" || e.PrivateKey == "" {
+		t.Fatalf("generated: %+v", e)
+	}
+	old := e.PublicKey
+	if err := dispatch("gen-key", []string{"deploy", "--force"}); err != nil {
+		t.Fatal(err)
+	}
+	st, _ = vault.Open(cfg.VaultPath, "pw")
+	if e := st.Doc.FindKind(vault.KindCredential, "deploy"); e.PublicKey == old || !strings.HasPrefix(e.PublicKey, "ssh-ed25519 ") || e.Username != "root" {
+		t.Fatalf("--force must replace the key and keep the rest: %+v", e)
+	}
+}
+
+// Every dispatched command is documented, and no help line is wider than 80 columns.
+func TestHelpCoversCommandsAndFits(t *testing.T) {
+	var b strings.Builder
+	printOverview(&b)
+	for _, c := range commands {
+		printCommand(&b, &c)
+		if !strings.Contains(b.String(), "  "+c.name) {
+			t.Errorf("%s missing from the overview", c.name)
+		}
+	}
+	for _, ln := range strings.Split(b.String(), "\n") {
+		if len([]rune(ln)) > 80 {
+			t.Errorf("line wider than 80: %q", ln)
+		}
+	}
+	isolate(t)
+	for _, name := range []string{"show", "rm", "add-key", "gen-key", "add-host", "sudo-password", "move-vault", "export-key", "add-password"} {
+		err := dispatch(name, nil)
+		if err == nil || !strings.Contains(err.Error(), "sshvault help "+name) {
+			t.Errorf("%s without arguments: %v", name, err)
+		}
+	}
+	if err := runHelp(&b, []string{"nope"}); err == nil {
+		t.Error("help for an unknown command must fail")
+	}
+}
