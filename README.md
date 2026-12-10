@@ -57,6 +57,7 @@ Import what you already have: `sshvault import keys <file|dir>`, `sshvault impor
 | `init`, `unlock`, `lock [--forget]`, `status` | vault and daemon state |
 | `list [hosts\|credentials]`, `show NAME [--secrets]` | inspect |
 | `add-key`, `add-password`, `add-host`, `rm` | edit (same name = update) |
+| `sudo-password <credential> [--clear]` | set the sudo password of a key or password credential (prompted). Never offered to ssh; synced to the `sudoPassword` of the Termix hosts that use the credential. An empty local value never clears the one on Termix. |
 | `export-key NAME` | print a private key |
 | `import keys\|ssh-config\|envs` | bring in existing setups |
 | `sshconfig [--print]` | (re)generate the ssh config |

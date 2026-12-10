@@ -39,6 +39,7 @@ Usage: sshvault [command] [args]      (no command: open the interactive TUI)
   show <name> [--secrets]   show one entry (secrets hidden unless --secrets)
   add-key <name> <keyfile> [--passphrase P | $SSHVAULT_KEY_PASSPHRASE] [--user U] [--folder F] [--force]
   add-password <name> [--user U] [--folder F]   (password read from prompt)
+  sudo-password <credential> [--clear]          set the sudo password of a key or password credential
   add-host <name> <hostname> [--port N] [--user U] [--cred NAME] [--jump HOST] [--folder F] [--pattern P]...
   import keys <file|dir>...      import private key files
   import ssh-config [file...]    import Host blocks (+ their keys) from ssh config

@@ -219,7 +219,8 @@ func credForm(e *vault.Entry) *form {
 		textField("folder", "Folder", "", folder),
 		textField("keyfile", "Private key", keyHelp, "").long().onlyFor("key"),
 		secretField("passphrase", "Key passphrase", "Only if the key is encrypted."+keep).onlyFor("key"),
-		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"))
+		secretField("password", "Password", strings.TrimSpace(keep)).onlyFor("password"),
+		secretField("sudo", "Sudo password", "Used for sudo on the server (synced to Termix, never offered to ssh)."+keep))
 	f := newForm(title, "", fs...)
 	if e != nil {
 		f.fixedType = string(e.CredType)
@@ -490,6 +491,9 @@ func (m model) submitCred() (tea.Model, tea.Cmd) {
 		} else if e.PrivateKey == "" && e.PublicKey == "" {
 			return m.fail(fmt.Errorf("paste a private key or give the path of a key file"))
 		}
+	}
+	if sp := f.getRaw("sudo"); sp != "" {
+		e.SudoPassword = sp
 	}
 	doc.Put(e)
 	return m.saved("credential saved")
@@ -909,7 +913,7 @@ func (m model) card(e *vault.Entry) string {
 	var l []string
 	add := func(k, v string) {
 		if v != "" {
-			l = append(l, cLabel.Render(pad(k, 12))+v)
+			l = append(l, cLabel.Render(pad(k, 14))+v)
 		}
 	}
 	add("name", e.Name)
@@ -927,7 +931,7 @@ func (m model) card(e *vault.Entry) string {
 	} else {
 		add("type", string(e.CredType))
 		add("username", e.Username)
-		w := max(20, m.w-20)
+		w := max(20, m.w-22)
 		add("public key", trunc(e.PublicKey, w))
 		secret := func(s string) string {
 			if s == "" {
@@ -938,8 +942,11 @@ func (m model) card(e *vault.Entry) string {
 			}
 			return "•••••• (v to reveal)"
 		}
-		add("password", secret(e.Password))
+		if e.CredType == vault.CredPassword {
+			add("password", secret(e.Password))
+		}
 		add("passphrase", secret(e.Passphrase))
+		add("sudo password", secret(e.SudoPassword))
 		if e.PrivateKey != "" {
 			if !m.reveal {
 				add("private key", secret(e.PrivateKey))
@@ -954,7 +961,7 @@ func (m model) card(e *vault.Entry) string {
 					if i == 0 {
 						lab = "private key"
 					}
-					l = append(l, cLabel.Render(pad(lab, 12))+trunc(ln, w))
+					l = append(l, cLabel.Render(pad(lab, 14))+trunc(ln, w))
 				}
 			}
 		}

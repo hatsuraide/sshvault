@@ -50,6 +50,11 @@ type Entry struct {
 	PublicKey  string   `json:"publicKey,omitempty"`
 	Passphrase string   `json:"passphrase,omitempty"`
 	Password   string   `json:"password,omitempty"`
+	// SudoPassword is the account's sudo password (either credential type).
+	// It is never offered to ssh; Termix keeps it on the host.
+	SudoPassword string `json:"sudoPassword,omitempty"`
+	// SudoBase is a hash of the sudo password as last agreed with Termix.
+	SudoBase string `json:"sudoBase,omitempty"`
 
 	// host
 	Hostname     string   `json:"hostname,omitempty"`

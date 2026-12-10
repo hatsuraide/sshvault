@@ -2,6 +2,7 @@ package termix
 
 import (
 	"errors"
+	"fmt"
 	"os/exec"
 	"strings"
 	"testing"
@@ -304,5 +305,58 @@ func TestInvalidRemotePublicKeyIsIgnored(t *testing.T) {
 	run(t, d, f, Options{})
 	if c := d.FindKind(vault.KindCredential, "k"); c == nil || c.PublicKey != "" && strings.Contains(c.PublicKey, "ARBITRARY") {
 		t.Fatalf("garbage public key stored: %+v", c)
+	}
+}
+
+func sudoSetup(t *testing.T) (*vault.Document, *fake, *vault.Entry, *vault.Entry) {
+	t.Helper()
+	d := vault.NewDocument()
+	f := newFake()
+	c := &vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "pw", CredType: vault.CredPassword, Password: "login", Username: "u"}
+	h := &vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c1"}
+	d.Put(c)
+	d.Put(h)
+	run(t, d, f, Options{})
+	return d, f, c, h
+}
+
+func TestSudoPasswordPushesToHostsAndSettles(t *testing.T) {
+	d, f, c, h := sudoSetup(t)
+	c.SudoPassword = "s3cret"
+	d.Put(c)
+	r := run(t, d, f, Options{DryRun: true})
+	if strings.Contains(fmt.Sprint(r.Actions), "s3cret") || f.hosts[h.TermixID]["sudoPassword"] != nil {
+		t.Fatal("dry run must not push or print the password")
+	}
+	run(t, d, f, Options{})
+	if f.hosts[h.TermixID]["sudoPassword"] != "s3cret" {
+		t.Fatalf("sudo password not pushed: %v", f.hosts[h.TermixID])
+	}
+	f.hosts[h.TermixID]["hasSudoPassword"] = true // what Termix reports afterwards
+	f.secrets[h.TermixID] = map[string]string{"sudoPassword": "s3cret"}
+	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(r))
+	}
+}
+
+func TestSudoPasswordPullsFromTermixAndFollowsChanges(t *testing.T) {
+	d, f, c, h := sudoSetup(t)
+	rh := f.hosts[h.TermixID]
+	rh["hasSudoPassword"] = true
+	f.secrets[h.TermixID] = map[string]string{"sudoPassword": "from-termix"}
+	run(t, d, f, Options{})
+	if c.SudoPassword != "from-termix" {
+		t.Fatalf("not pulled: %q", c.SudoPassword)
+	}
+	f.secrets[h.TermixID]["sudoPassword"] = "rotated" // changed on Termix later
+	run(t, d, f, Options{})
+	if c.SudoPassword != "rotated" {
+		t.Fatalf("remote change not pulled: %q", c.SudoPassword)
+	}
+	c.SudoPassword = "" // clearing locally must not wipe Termix
+	d.Put(c)
+	run(t, d, f, Options{})
+	if f.secrets[h.TermixID]["sudoPassword"] != "rotated" || rh["sudoPassword"] != nil {
+		t.Fatal("an empty local value must never clear the remote one")
 	}
 }

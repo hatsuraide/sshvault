@@ -422,3 +422,26 @@ func TestFilterAndNavigation(t *testing.T) {
 		t.Fatalf("filter: %v", it)
 	}
 }
+
+func TestSudoPasswordFieldAndCardHidePasswordForKeys(t *testing.T) {
+	m, _ := unlocked(t)
+	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x", Password: "legacy-login", SudoPassword: "sudo-secret"})
+	m.tab = tabCreds
+	m = send(m, typ("e"))
+	if v := m.form.view(); strings.Contains(v, "Password ") && !strings.Contains(v, "Sudo password") || !strings.Contains(v, "Sudo password") {
+		t.Fatalf("edit form:\n%s", v)
+	}
+	if v := m.form.view(); strings.Contains(v, "\nPassword") {
+		t.Fatalf("key credentials must not offer a login password:\n%s", v)
+	}
+	m = setField(m, "sudo", "new-sudo")
+	m = send(m, key(tea.KeyCtrlS))
+	if got := m.st.Doc.Get("c").SudoPassword; m.err != "" || got != "new-sudo" {
+		t.Fatalf("sudo not saved: %q %q", got, m.err)
+	}
+	m = send(m, typ("v"))
+	v := m.View()
+	if !strings.Contains(v, "new-sudo") || strings.Contains(v, "legacy-login") {
+		t.Fatalf("card must show the sudo password and not a login password for keys:\n%s", v)
+	}
+}

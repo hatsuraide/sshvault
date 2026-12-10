@@ -250,9 +250,36 @@ func dispatch(cmd string, args []string) error {
 				}
 				return ""
 			}
-			cp.PrivateKey, cp.Passphrase, cp.Password = mask(cp.PrivateKey), mask(cp.Passphrase), mask(cp.Password)
+			cp.PrivateKey, cp.Passphrase, cp.Password, cp.SudoPassword = mask(cp.PrivateKey), mask(cp.Passphrase), mask(cp.Password), mask(cp.SudoPassword)
+			cp.SudoBase = ""
 		}
 		return printEntry(&cp)
+
+	case "sudo-password":
+		f := parseFlags(args, "clear")
+		if len(f.pos) != 1 {
+			return fmt.Errorf("usage: sudo-password <credential> [--clear]   (password read from prompt or stdin)")
+		}
+		s, cfg, err := openVault()
+		if err != nil {
+			return err
+		}
+		e := s.Doc.FindKind(vault.KindCredential, f.pos[0])
+		if e == nil {
+			return fmt.Errorf("no credential %q", f.pos[0])
+		}
+		if f.on["clear"] {
+			e.SudoPassword, e.SudoBase = "", ""
+		} else {
+			pw, err := readSecret("Sudo password: ")
+			if err != nil {
+				return err
+			}
+			e.SudoPassword = pw
+		}
+		s.Doc.Put(e)
+		fmt.Println("updated sudo password of", e.Name)
+		return commit(s, cfg)
 
 	case "add-key":
 		f := parseFlags(args, "force")
@@ -439,6 +466,7 @@ func printEntry(e *vault.Entry) error {
 	row("privateKey", e.PrivateKey)
 	row("passphrase", e.Passphrase)
 	row("password", e.Password)
+	row("sudo password", e.SudoPassword)
 	row("updated", e.UpdatedAt.Format("2006-01-02 15:04:05Z"))
 	return w.Flush()
 }
