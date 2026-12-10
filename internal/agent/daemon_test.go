@@ -263,3 +263,19 @@ func TestMoveSwitchesToNewFile(t *testing.T) {
 		t.Fatal("locked move must just switch the path")
 	}
 }
+
+// A key whose vault entry carries a passphrase it does not need (as Termix can
+// hand back) is still served.
+func TestStalePassphraseKeyIsServed(t *testing.T) {
+	doc := vault.NewDocument()
+	plain, _ := vault.GenerateKey("ed25519", "", "")
+	e, err := doc.UpsertKey("k", plain, "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Passphrase = "stale-from-termix"
+	doc.Put(e)
+	if keys := parseKeys(doc); len(keys) != 1 {
+		t.Fatalf("got %d keys, want 1", len(keys))
+	}
+}

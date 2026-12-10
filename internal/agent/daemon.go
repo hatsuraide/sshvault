@@ -161,13 +161,7 @@ func parseKeys(doc *vault.Document) []agent.AddedKey {
 		if e.CredType != vault.CredKey || e.PrivateKey == "" {
 			continue
 		}
-		var raw any
-		var err error
-		if e.Passphrase != "" {
-			raw, err = ssh.ParseRawPrivateKeyWithPassphrase([]byte(e.PrivateKey), []byte(e.Passphrase))
-		} else {
-			raw, err = ssh.ParseRawPrivateKey([]byte(e.PrivateKey))
-		}
+		raw, err := vault.ParseRawKey([]byte(e.PrivateKey), e.Passphrase)
 		if err != nil {
 			log.Printf("skipping key %q: %v", e.Name, err)
 			continue
