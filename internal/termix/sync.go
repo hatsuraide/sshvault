@@ -327,7 +327,7 @@ func (s *syncer) credentials(rcreds, rhosts []Obj) {
 			s.act("credential", "update local", e.Name, why, nil)
 			s.local(func() {
 				s.pullCred(ent, rc, detail, rid, rhosts, false)
-				ent.UpdatedAt = remoteT
+				ent.UpdatedAt = vault.NotAfterNow(remoteT)
 				s.mark(ent, credSnapL(ent))
 			})
 		case dir == "merge":
@@ -679,15 +679,23 @@ func (s *syncer) hosts(rhosts []Obj) {
 		id := h.ID()
 		s.local(func() { e.TermixID = id })
 	}
-	for _, e := range live { // exact name first ...
+	// exact name and address first: a name alone is not enough, since the
+	// first sync adopts the Termix address and uploads the local sudo
+	// password, which must not go to a different machine of the same name
+	for _, e := range live {
 		if s.hostRID[e.ID] != 0 || e.TermixID != 0 || e.Hostname == "" {
 			continue
 		}
 		for _, h := range rhosts {
-			if !taken[h.ID()] && h.Str("name") == e.Name {
-				link(e, h)
-				break
+			if taken[h.ID()] || h.Str("name") != e.Name {
+				continue
 			}
+			if !strings.EqualFold(h.Str("ip"), e.Hostname) {
+				s.act("host", "note", e.Name, "a Termix host has this name but another address: not linked", nil)
+				continue
+			}
+			link(e, h)
+			break
 		}
 	}
 	for _, e := range live { // ... then same address/port/user
@@ -799,7 +807,7 @@ func (s *syncer) hosts(rhosts []Obj) {
 			s.act("host", "update local", e.Name, why, nil)
 			s.local(func() {
 				s.applyHost(ent, rh, s.revMap(s.credRID), false)
-				ent.UpdatedAt = remoteT
+				ent.UpdatedAt = vault.NotAfterNow(remoteT)
 				s.mark(ent, s.hostSnapL(ent))
 			})
 		case dir == "merge":

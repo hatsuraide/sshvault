@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -111,5 +112,31 @@ func TestIdentityFilePubImportsPrivateNextToIt(t *testing.T) {
 	h := d.FindKind(vault.KindHost, "h")
 	if c := d.Get(h.CredentialID); c == nil || c.PrivateKey == "" {
 		t.Fatalf("private key next to the .pub not imported: %+v", c)
+	}
+}
+
+// `Host a b` without HostName means two hosts (ssh connects to what was
+// typed); importing b as an alias of a would send it to a.
+func TestMultiNameBlockWithoutHostName(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config")
+	os.WriteFile(cfg, []byte("Host server1 server2 *.lan\n  User admin\n\nHost db db.example.com\n  HostName 10.0.0.9\n"), 0o600)
+	d := vault.NewDocument()
+	r := SSHConfig(d, []string{cfg})
+	for _, n := range []string{"server1", "server2"} {
+		h := d.FindKind(vault.KindHost, n)
+		if h == nil || h.Hostname != n || h.User != "admin" || len(h.Patterns) != 0 {
+			t.Fatalf("%s: %+v report %+v", n, h, r)
+		}
+	}
+	if db := d.FindKind(vault.KindHost, "db"); db == nil || db.Hostname != "10.0.0.9" || len(db.Patterns) != 1 || db.Patterns[0] != "db.example.com" {
+		t.Fatalf("db: %+v", db)
+	}
+	found := false
+	for _, s := range r.Skipped {
+		found = found || strings.Contains(s, "*.lan")
+	}
+	if !found {
+		t.Fatalf("dropped pattern not reported: %+v", r.Skipped)
 	}
 }

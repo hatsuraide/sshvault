@@ -4,8 +4,9 @@ package update
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
-	"encoding/hex"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -26,7 +27,36 @@ var APIBase = "https://api.github.com/repos/hatsuraide/sshvault"
 type Release struct {
 	Version  string // without the leading v
 	AssetURL string // binary for this OS/architecture ("" if none)
-	SumURL   string // its .sha256 file ("" for older releases)
+	SigURL   string // its .sig file ("" if none: such a release is not installed)
+}
+
+// ReleaseKeys are the Ed25519 public keys (base64) whose signatures a
+// downloaded release must carry. The private key is only in the release
+// workflow's secrets, so taking over the GitHub releases alone cannot push a
+// binary to installed daemons. Replaced in tests.
+var ReleaseKeys = []string{releaseKey}
+
+// SignedMessage is what a release signature covers: the version (so an old
+// signed binary cannot be passed off as a newer release), the asset name and
+// the binary's SHA-256.
+func SignedMessage(version, asset string, sum []byte) []byte {
+	return []byte(fmt.Sprintf("sshvault release v1\n%s\n%s\n%x\n", version, asset, sum))
+}
+
+// verify checks sig (base64) over the message against ReleaseKeys.
+func verify(version, asset string, sum []byte, sig string) error {
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(sig))
+	if err != nil || len(raw) != ed25519.SignatureSize {
+		return fmt.Errorf("malformed signature for %s", asset)
+	}
+	msg := SignedMessage(version, asset, sum)
+	for _, k := range ReleaseKeys {
+		pub, err := base64.StdEncoding.DecodeString(k)
+		if err == nil && len(pub) == ed25519.PublicKeySize && ed25519.Verify(pub, msg, raw) {
+			return nil
+		}
+	}
+	return fmt.Errorf("bad signature for %s %s: not installed", asset, version)
 }
 
 var client = &http.Client{Timeout: 2 * time.Minute}
@@ -108,19 +138,22 @@ func Latest(ctx context.Context, current string) (Release, error) {
 		switch a.Name {
 		case AssetName():
 			r.AssetURL = a.URL
-		case AssetName() + ".sha256":
-			r.SumURL = a.URL
+		case AssetName() + ".sig":
+			r.SigURL = a.URL
 		}
 	}
 	return r, nil
 }
 
-// Apply downloads the release binary, verifies it (checksum when published,
-// and the new binary must report the expected version) and atomically
+// Apply downloads the release binary, verifies its signature before running
+// anything, checks that it reports the expected version and atomically
 // replaces exe with it.
 func Apply(ctx context.Context, r Release, exe, current string) error {
 	if r.AssetURL == "" {
 		return fmt.Errorf("release %s has no %s", r.Version, AssetName())
+	}
+	if r.SigURL == "" {
+		return fmt.Errorf("release %s has no signature for %s: not installed", r.Version, AssetName())
 	}
 	ua := "sshvault/" + current
 	tmp, err := os.CreateTemp(filepath.Dir(exe), ".sshvault-update-*")
@@ -145,21 +178,20 @@ func Apply(ctx context.Context, r Release, exe, current string) error {
 	if err != nil {
 		return err
 	}
-	if r.SumURL != "" {
-		sr, err := get(ctx, r.SumURL, ua)
-		if err != nil {
-			return err
-		}
-		b, _ := io.ReadAll(io.LimitReader(sr.Body, 4096))
-		sr.Body.Close()
-		want := strings.Fields(string(b))
-		if len(want) == 0 || !strings.EqualFold(want[0], hex.EncodeToString(h.Sum(nil))) {
-			return fmt.Errorf("checksum mismatch for %s", AssetName())
-		}
+	sr, err := get(ctx, r.SigURL, ua)
+	if err != nil {
+		return err
+	}
+	sig, _ := io.ReadAll(io.LimitReader(sr.Body, 4096))
+	sr.Body.Close()
+	if err := verify(r.Version, AssetName(), h.Sum(nil), string(sig)); err != nil {
+		return err
 	}
 	vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(vctx, tmp.Name(), "version").Output()
+	vc := exec.CommandContext(vctx, tmp.Name(), "version")
+	vc.Env = []string{"PATH=/usr/bin:/bin"} // none of our secrets (SSHVAULT_PASSPHRASE)
+	out, err := vc.Output()
 	if err != nil || strings.TrimSpace(string(out)) != "sshvault "+r.Version {
 		return fmt.Errorf("the downloaded binary does not work (reports %q)", strings.TrimSpace(string(out)))
 	}
@@ -176,6 +208,7 @@ func Check(ctx context.Context, current string) (r Release, ok bool, err error) 
 	if err != nil {
 		return r, false, err
 	}
-	// a release whose binaries are still being built is not available yet
-	return r, r.AssetURL != "" && Newer(r.Version, current), nil
+	// a release whose binaries are still being built (or signed) is not
+	// available yet
+	return r, r.AssetURL != "" && r.SigURL != "" && Newer(r.Version, current), nil
 }

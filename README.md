@@ -46,10 +46,15 @@ cat site.conf | sshvault sudo web -- tee /etc/nginx/sites-enabled/site.conf
 ```
 
 The daemon runs ssh and enters the sudo password itself. The caller never sees it, which lets
-an agent use sudo without being able to read the password. `sshvault help agents` prints
+an agent use sudo without being handed the password. `sshvault help agents` prints
 instructions to paste into an agent's `AGENTS.md` or `CLAUDE.md`. Turn it off with the
-`sshvault sudo` setting. It keeps honest agents away from the password. It is not a sandbox:
-anything running as your user can still read the keyring and open the vault.
+`sshvault sudo` setting.
+
+This keeps cooperative agents and scripts away from the password; it is not a security boundary
+against a program that wants it. Anything running as your user can read the keyring and open the
+vault, change your ssh files or the sshvault binary, and with root on a host (which `sshvault sudo`
+gives) it can replace sudo there and catch the next password. Give such programs their own user, and
+use a different sudo password per host so one leak does not open the others.
 
 ## Termix
 
@@ -66,8 +71,9 @@ For unattended sync, use an account without 2FA or a full-scope API key. A read-
 - Lose the passphrase and the vault is gone. There is no recovery.
 - With keyring unlock on, your unlocked desktop session can open the vault.
 - Revealing, copying or exporting a secret puts it in plain text where you sent it.
-  The TUI clears copied secrets from the clipboard after 30 s.
-- The daemon updates itself to new releases. Turn it off with Auto-update on the Settings tab,
-  update by hand with `sshvault update`.
+  The TUI marks copied secrets as sensitive (so clipboard managers skip them) and clears them
+  after 30 s, also when you quit earlier.
+- The daemon updates itself to new releases, and only installs binaries signed with the release
+  key. Turn it off with Auto-update on the Settings tab, update by hand with `sshvault update`.
 - Settings live in `~/.config/sshvault/settings.json`. Change them in the TUI.
   Move the vault with `m` on the Settings tab or with `sshvault move-vault <path>`.

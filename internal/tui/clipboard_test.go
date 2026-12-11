@@ -10,8 +10,15 @@ import (
 func fakeClipboard(t *testing.T) *[]string {
 	var got []string
 	old := clipboardWrite
-	clipboardWrite = func(s string) error { got = append(got, s); return nil }
-	t.Cleanup(func() { clipboardWrite = old })
+	oldRead := clipboardRead
+	clipboardWrite = func(s string, _ bool) error { got = append(got, s); return nil }
+	clipboardRead = func() (string, bool) {
+		if len(got) == 0 {
+			return "", true
+		}
+		return got[len(got)-1], true
+	}
+	t.Cleanup(func() { clipboardWrite, clipboardRead = old, oldRead })
 	return &got
 }
 
@@ -51,6 +58,14 @@ func TestCopyFromCredentialAndHost(t *testing.T) {
 	if len(*clip) != 4 || (*clip)[3] != "" {
 		t.Fatalf("clipboard not cleared: %q", *clip)
 	}
+	// a clipboard changed by the user meanwhile is left alone
+	m = send(m, typ("c"), typ("k"))
+	*clip = append(*clip, "copied elsewhere")
+	m = send(m, clipClearMsg(m.clipSeq))
+	if (*clip)[len(*clip)-1] != "copied elsewhere" {
+		t.Fatalf("cleared someone else's clipboard: %q", *clip)
+	}
+	*clip = (*clip)[:4]
 	// any other key cancels the menu without copying
 	m = send(m, typ("c"), typ("z"))
 	if m.copyMenu || len(*clip) != 4 {

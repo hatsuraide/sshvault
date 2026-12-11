@@ -3,7 +3,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,15 +33,21 @@ import (
 // password. The client passes its stdout and stderr as file descriptors and
 // streams its stdin over the control connection; the exit code comes back in
 // the response.
+//
+// This keeps the password away from cooperative callers; it is no boundary
+// against a hostile process of the same user (which can read the keyring,
+// change files ssh or the remote shell read, or plant a sudo as root).
 
 // sudoRemotePath is the PATH the remote helper uses to find sudo, so a sudo
 // earlier in the user's own PATH is not picked up.
-var sudoRemotePath = "/run/wrappers/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+var sudoRemotePath = "/run/wrappers/bin:/usr/bin:/bin:/usr/sbin:/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/local/sbin"
 
 func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
 
-// sudoScript is the POSIX sh program run on the host. It reads the password
-// (one line, possibly empty) from stdin, validates it with `sudo -S -v`, then
+// sudoScript is the POSIX sh program run on the host. It first prints ready
+// (a random line the daemon waits for, so the password is not sent while
+// shell startup files still run), then reads the password (one line, possibly
+// empty) from stdin, validates it with `sudo -S -v`, then
 // runs the command with `sudo -n`, which uses the timestamp that -v just made.
 // The password only ever reaches the stdin of `sudo -v`; the command gets the
 // rest of stdin, so it cannot read the password even where sudo needs none.
@@ -47,14 +55,18 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // sshd does not stop a command when a session without a terminal goes away,
 // so the command runs in the background while a watcher checks the ssh
 // session (our parent); once it is gone, sudo gets SIGTERM and passes it on.
-func sudoScript(args []string) string {
+//
+// The output of `sudo -v` is discarded: it is the only step that sees the
+// password, so nothing it prints can carry the password back.
+func sudoScript(ready string, args []string) string {
 	q := make([]string, len(args))
 	for i, a := range args {
 		q[i] = shQuote(a)
 	}
-	return "IFS= read -r p\n" +
+	return "printf '%s\\n' " + shQuote(ready) + "\n" +
+		"IFS= read -r p\n" +
 		"if [ -n \"$p\" ]; then\n" +
-		"  printf '%s\\n' \"$p\" | sudo -S -p '' -v || { unset p; echo 'sshvault: sudo did not accept the stored password' >&2; exit 1; }\n" +
+		"  printf '%s\\n' \"$p\" | sudo -S -p '' -v >/dev/null 2>&1 || { unset p; echo 'sshvault: sudo did not accept the stored password' >&2; exit 1; }\n" +
 		"fi\n" +
 		"unset p\n" +
 		"parent=$PPID\n" +
@@ -72,8 +84,8 @@ func sudoScript(args []string) string {
 // sudoRemoteCommand wraps the script for the remote login shell. The script
 // travels base64-encoded, so its quoting means the same in sh, bash, zsh and
 // fish; env -i drops variables and exported shell functions.
-func sudoRemoteCommand(args []string) string {
-	b64 := base64.StdEncoding.EncodeToString([]byte(sudoScript(args)))
+func sudoRemoteCommand(ready string, args []string) string {
+	b64 := base64.StdEncoding.EncodeToString([]byte(sudoScript(ready, args)))
 	return "exec /usr/bin/env -i PATH=" + sudoRemotePath + ` sh -c 'eval "$(echo ` + b64 + ` | base64 -d)"'`
 }
 
@@ -130,6 +142,11 @@ func (d *Daemon) agentSocketForSSH() string {
 
 // sudo runs one `sshvault sudo` request. files are the client's stdout and
 // stderr; stdin is the rest of the control connection.
+//
+// ssh reads only the generated config (not ~/.ssh/config, which other
+// programs can change), and the entry's address, port and user are given on
+// the command line, where they win over any config block: the password goes
+// to the host it belongs to, whatever patterns overlap.
 func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader) (int, error) {
 	if len(files) != 2 {
 		return -1, errors.New("sudo needs the caller's stdout and stderr")
@@ -143,6 +160,7 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 	d.mu.Lock()
 	st := d.store
 	sock := d.agentSocketForSSH()
+	cfgPath := d.cfg.SSHConfigPath
 	d.mu.Unlock()
 	if st == nil {
 		return -1, errors.New("the daemon is locked; run: sshvault unlock")
@@ -156,16 +174,35 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 	if alias == "" {
 		return -1, fmt.Errorf("host %q has no address", h.Name)
 	}
+	if _, err := os.Stat(cfgPath); err != nil {
+		return -1, fmt.Errorf("the generated ssh config is missing (%v); run: sshvault config", err)
+	}
+	sshBin, err := d.sshBinary()
+	if err != nil {
+		return -1, err
+	}
 	pw := h.SudoPassword
+
+	args := []string{"-F", cfgPath, "-T",
+		"-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "HostName=" + h.Hostname}
+	if h.Port > 0 && h.Port < 65536 {
+		args = append(args, "-o", fmt.Sprintf("Port=%d", h.Port))
+	}
+	if u := sshconfig.EffectiveUser(st.Doc, h); u != "" {
+		args = append(args, "-o", "User="+u)
+	}
+	ready := "sshvault-ready-" + randHex(16)
+	args = append(args, alias, sudoRemoteCommand(ready, req.Args))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go cancelWhenPeerExits(ctx, c, cancel)
 
-	cmd := exec.CommandContext(ctx, d.sshBinary(), "-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", alias, sudoRemoteCommand(req.Args))
+	cmd := exec.CommandContext(ctx, sshBin, args...)
 	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+sock)
-	out, errOut := newRedactor(files[0], pw), newRedactor(files[1], pw)
-	cmd.Stdout, cmd.Stderr = out, errOut
+	out := newReadyWriter(files[0], ready)
+	cmd.Stdout, cmd.Stderr = out, files[1]
 	in, err := cmd.StdinPipe()
 	if err != nil {
 		return -1, err
@@ -173,17 +210,22 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 	if err := cmd.Start(); err != nil {
 		return -1, fmt.Errorf("starting ssh: %v", err)
 	}
+	done := make(chan struct{})
 	go func() {
-		// the password line first, then the caller's stdin; Wait closes the
-		// pipe when ssh exits, which ends this copy
-		if _, err := io.WriteString(in, pw+"\n"); err == nil {
-			io.Copy(in, stdin)
+		// the password line once the remote script runs, then the caller's
+		// stdin; Wait closes the pipe when ssh exits, which ends this copy
+		select {
+		case <-out.ready:
+			if _, err := io.WriteString(in, pw+"\n"); err == nil {
+				io.Copy(in, stdin)
+			}
+		case <-done:
 		}
 		in.Close()
 	}()
 	err = cmd.Wait()
+	close(done)
 	out.Close()
-	errOut.Close()
 	code := 0
 	var ee *exec.ExitError
 	switch {
@@ -198,30 +240,34 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 	return code, nil
 }
 
-func (d *Daemon) sshBinary() string {
-	if d.SSHBinary != "" {
-		return d.SSHBinary
+func randHex(n int) string {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
 	}
-	return "ssh"
+	return hex.EncodeToString(b)
+}
+
+// sshCandidates are the places ssh is looked for. A fixed list, not PATH:
+// the daemon's environment can be changed by other programs of the user.
+var sshCandidates = []string{"/usr/bin/ssh", "/run/current-system/sw/bin/ssh", "/usr/local/bin/ssh", "/bin/ssh"}
+
+func (d *Daemon) sshBinary() (string, error) {
+	if d.SSHBinary != "" {
+		return d.SSHBinary, nil
+	}
+	for _, p := range sshCandidates {
+		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
+			return p, nil
+		}
+	}
+	return "", fmt.Errorf("ssh not found in %s", strings.Join(sshCandidates, ", "))
 }
 
 // cancelWhenPeerExits stops the remote command when the calling process goes
 // away (Ctrl-C), even if its output is a terminal that never reports errors.
 func cancelWhenPeerExits(ctx context.Context, c net.Conn, cancel func()) {
-	uc, ok := c.(*net.UnixConn)
-	if !ok {
-		return
-	}
-	raw, err := uc.SyscallConn()
-	if err != nil {
-		return
-	}
-	pid := 0
-	raw.Control(func(fd uintptr) {
-		if u, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED); err == nil {
-			pid = int(u.Pid)
-		}
-	})
+	pid := peerPID(c)
 	if pid <= 0 {
 		return
 	}
@@ -240,72 +286,60 @@ func cancelWhenPeerExits(ctx context.Context, c net.Conn, cancel func()) {
 	}
 }
 
-// redactor replaces the secret in a byte stream with ****, also when it is
-// split across writes. It holds back up to len(secret)-1 bytes of the last
-// line and flushes them after a short pause, so prompts still appear.
-type redactor struct {
-	mu     sync.Mutex
-	w      io.Writer
-	secret []byte
-	buf    []byte
-	timer  *time.Timer
+// readyWriter passes the remote output on, except the ready line, and closes
+// ready once that line has been seen. Output before it (from shell startup
+// files) is held until then, at most 64 KiB.
+type readyWriter struct {
+	mu    sync.Mutex
+	w     io.Writer
+	line  []byte
+	buf   []byte
+	seen  bool
+	ready chan struct{}
 }
 
-var redactMask = []byte("****")
-
-func newRedactor(w io.Writer, secret string) *redactor {
-	return &redactor{w: w, secret: []byte(secret)}
+func newReadyWriter(w io.Writer, ready string) *readyWriter {
+	return &readyWriter{w: w, line: []byte(ready + "\n"), ready: make(chan struct{})}
 }
 
-func (r *redactor) Write(p []byte) (int, error) {
+func (r *readyWriter) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.secret) == 0 {
+	if r.seen {
 		_, err := r.w.Write(p)
 		return len(p), err
 	}
 	r.buf = append(r.buf, p...)
-	r.buf = bytes.ReplaceAll(r.buf, r.secret, redactMask)
-	// hold back what could be the start of the secret: at most len-1 bytes,
-	// and never a newline (a password is one line)
-	n := len(r.buf) - (len(r.secret) - 1)
-	if i := bytes.LastIndexByte(r.buf, '\n'); i+1 > n {
-		n = i + 1
+	if i := bytes.Index(r.buf, r.line); i >= 0 {
+		r.seen = true
+		close(r.ready)
+		rest := append(r.buf[:i:i], r.buf[i+len(r.line):]...)
+		r.buf = nil
+		if len(rest) > 0 {
+			if _, err := r.w.Write(rest); err != nil {
+				return 0, err
+			}
+		}
+		return len(p), nil
 	}
-	if n > 0 {
+	if keep := len(r.line) - 1; len(r.buf) > 64<<10+keep {
+		n := len(r.buf) - keep
 		if _, err := r.w.Write(r.buf[:n]); err != nil {
 			return 0, err
 		}
 		r.buf = append(r.buf[:0], r.buf[n:]...)
 	}
-	if len(r.buf) > 0 {
-		if r.timer == nil {
-			r.timer = time.AfterFunc(200*time.Millisecond, r.flush)
-		} else {
-			r.timer.Reset(200 * time.Millisecond)
-		}
-	}
 	return len(p), nil
 }
 
-// flush writes the held-back bytes. Only a prefix of the secret can be among
-// them, and only if the output paused in the middle of it.
-func (r *redactor) flush() {
+// Close writes what was held back if the ready line never came.
+func (r *readyWriter) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.buf) > 0 {
 		r.w.Write(r.buf)
-		r.buf = r.buf[:0]
+		r.buf = nil
 	}
-}
-
-func (r *redactor) Close() error {
-	r.mu.Lock()
-	if r.timer != nil {
-		r.timer.Stop()
-	}
-	r.mu.Unlock()
-	r.flush()
 	return nil
 }
 

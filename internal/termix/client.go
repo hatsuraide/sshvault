@@ -61,12 +61,15 @@ func (c *Client) do(method, path string, body, out any) error {
 	if resp.StatusCode/100 != 2 {
 		var e struct{ Error string }
 		_ = json.Unmarshal(data, &e)
+		// only the server's own error message: a raw body (a proxy's page,
+		// or a server echoing the request) can carry what was sent, and
+		// these errors end up in the daemon log
 		msg := e.Error
+		if len(msg) > 200 {
+			msg = msg[:200]
+		}
 		if msg == "" {
-			msg = strings.TrimSpace(string(data))
-			if len(msg) > 200 {
-				msg = msg[:200]
-			}
+			msg = http.StatusText(resp.StatusCode)
 		}
 		if resp.StatusCode == http.StatusForbidden && c.token != "" {
 			msg += " (read-only API key: use a full-scope key, or set the sync direction to pull)"

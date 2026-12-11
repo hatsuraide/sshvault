@@ -118,3 +118,44 @@ func TestHostNameIsAPattern(t *testing.T) {
 		}
 	}
 }
+
+// A pattern on one host must not capture another host's name or address,
+// and aliases differing only in case are different in ssh's eyes.
+func TestPatternsDoNotCaptureOtherHosts(t *testing.T) {
+	d := vault.NewDocument()
+	d.Put(&vault.Entry{ID: "g", Kind: vault.KindHost, Name: "aaa-gw", Hostname: "10.0.0.1", Patterns: []string{"prod-*", "gw.lan", "10.0.0.*", "!x"}})
+	d.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "prod-db", Hostname: "10.0.0.2"})
+	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "web", Hostname: "1.1.1.1"})
+	d.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "WEB", Hostname: "1.1.1.2"})
+	d.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan", Patterns: []string{"*.lan"}})
+	s := Render(d, func(*vault.Entry) string { return "x" })
+	for _, want := range []string{
+		"Host aaa-gw 10.0.0.1 gw.lan !x\n",
+		`# pattern "prod-*" left out: it also matches host prod-db`,
+		`# pattern "10.0.0.*" left out: it also matches host prod-db`,
+		"Host prod-db 10.0.0.2\n",
+		"Host *.lan\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	if !(strings.Contains(s, "Host web 1.1.1.1\n") && strings.Contains(s, "Host WEB-2 1.1.1.2\n")) &&
+		!(strings.Contains(s, "Host WEB 1.1.1.2\n") && strings.Contains(s, "Host web-2 1.1.1.1\n")) {
+		t.Errorf("case-only alias clash not resolved:\n%s", s)
+	}
+	if strings.Contains(s, "gw 10.0.0.1 prod-*") {
+		t.Errorf("overlapping pattern kept:\n%s", s)
+	}
+}
+
+func TestGlobMatch(t *testing.T) {
+	for _, c := range []struct {
+		p, s string
+		ok   bool
+	}{{"*", "x", true}, {"prod-*", "PROD-db", true}, {"10.0.0.?", "10.0.0.1", true}, {"10.0.0.?", "10.0.0.12", false}, {"a*b*c", "aXbYc", true}, {"a*b", "ab c", false}} {
+		if globMatch(c.p, c.s) != c.ok {
+			t.Errorf("globMatch(%q, %q) != %v", c.p, c.s, c.ok)
+		}
+	}
+}

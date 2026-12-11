@@ -168,6 +168,42 @@ func ParseSSHConfig(path string) ([]Block, error) {
 
 func isWild(s string) bool { return strings.ContainsAny(s, "*?!") }
 
+type splitHost struct {
+	name string
+	pats []string
+	note string
+}
+
+// splitBlock turns the names of a Host line into hosts. With a HostName, the
+// first literal name is the host and the other names are its aliases. Without
+// one, every name is its own host (ssh connects to what was typed), and
+// wildcard patterns are not imported: as patterns of one host they would send
+// every matching name to that host.
+func splitBlock(patterns []string, hostName string) []splitHost {
+	var lits, wild []string
+	for _, p := range patterns {
+		if isWild(p) {
+			wild = append(wild, p)
+		} else {
+			lits = append(lits, p)
+		}
+	}
+	if len(lits) == 0 {
+		return []splitHost{{note: "pattern-only block " + strings.Join(patterns, " ")}}
+	}
+	if hostName != "" {
+		return []splitHost{{name: lits[0], pats: append(append([]string{}, lits[1:]...), wild...)}}
+	}
+	var out []splitHost
+	for _, n := range lits {
+		out = append(out, splitHost{name: n, pats: []string{}})
+	}
+	if len(wild) > 0 {
+		out[0].note = "patterns " + strings.Join(wild, " ") + " not imported (block has no HostName)"
+	}
+	return out
+}
+
 // SSHConfig imports Host blocks (and the keys they reference) from ssh_config files.
 func SSHConfig(doc *vault.Document, paths []string) *Report {
 	r := &Report{}
@@ -176,6 +212,40 @@ func SSHConfig(doc *vault.Document, paths []string) *Report {
 		jump string
 	}
 	var jumps []pending
+	importHost := func(path string, bl Block, name string, pats []string) {
+		bad := !vault.ValidHostname(name) || (bl.HostName != "" && !vault.ValidHostname(bl.HostName)) ||
+			(bl.User != "" && !vault.ValidUser(bl.User))
+		for _, p := range pats {
+			bad = bad || !vault.ValidPattern(p)
+		}
+		if bad {
+			r.skip(path + ": host " + sshconfig.Alias(name) + " has unsupported characters")
+			return
+		}
+		e := doc.FindKind(vault.KindHost, name)
+		if e == nil {
+			e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: name}
+		}
+		e.Hostname, e.User, e.Patterns = bl.HostName, bl.User, pats
+		if e.Hostname == "" {
+			e.Hostname = name
+		}
+		if bl.Port != "" {
+			e.Port, _ = strconv.Atoi(bl.Port)
+		}
+		if bl.IdentityFile != "" {
+			if c := credFor(doc, bl.IdentityFile); c != nil {
+				e.CredentialID = c.ID
+			} else {
+				r.skip(name + ": identity " + bl.IdentityFile + " not importable")
+			}
+		}
+		doc.Put(e)
+		r.add("host " + name)
+		if bl.ProxyJump != "" {
+			jumps = append(jumps, pending{e, bl.ProxyJump})
+		}
+	}
 	for _, path := range paths {
 		if b, err := readSmallFile(path, 4<<20); err == nil && strings.HasPrefix(string(b), sshconfig.Header[:20]) {
 			r.skip(path + ": generated file")
@@ -187,52 +257,13 @@ func SSHConfig(doc *vault.Document, paths []string) *Report {
 			continue
 		}
 		for _, bl := range blocks {
-			name, pats := "", []string{}
-			for _, p := range bl.Patterns {
-				switch {
-				case isWild(p):
-					pats = append(pats, p)
-				case name == "":
-					name = p
-				default:
-					pats = append(pats, p) // extra alias: keep it resolvable
+			for _, h := range splitBlock(bl.Patterns, bl.HostName) {
+				if h.note != "" {
+					r.skip(path + ": " + h.note)
 				}
-			}
-			if name == "" {
-				r.skip(path + ": pattern-only block " + strings.Join(bl.Patterns, " "))
-				continue
-			}
-			bad := !vault.ValidHostname(name) || (bl.HostName != "" && !vault.ValidHostname(bl.HostName)) ||
-				(bl.User != "" && !vault.ValidUser(bl.User))
-			for _, p := range pats {
-				bad = bad || !vault.ValidPattern(p)
-			}
-			if bad {
-				r.skip(path + ": host " + sshconfig.Alias(name) + " has unsupported characters")
-				continue
-			}
-			e := doc.FindKind(vault.KindHost, name)
-			if e == nil {
-				e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: name}
-			}
-			e.Hostname, e.User, e.Patterns = bl.HostName, bl.User, pats
-			if e.Hostname == "" {
-				e.Hostname = name
-			}
-			if bl.Port != "" {
-				e.Port, _ = strconv.Atoi(bl.Port)
-			}
-			if bl.IdentityFile != "" {
-				if c := credFor(doc, bl.IdentityFile); c != nil {
-					e.CredentialID = c.ID
-				} else {
-					r.skip(name + ": identity " + bl.IdentityFile + " not importable")
+				if h.name != "" {
+					importHost(path, bl, h.name, h.pats)
 				}
-			}
-			doc.Put(e)
-			r.add("host " + name)
-			if bl.ProxyJump != "" {
-				jumps = append(jumps, pending{e, bl.ProxyJump})
 			}
 		}
 	}

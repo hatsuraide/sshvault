@@ -24,10 +24,11 @@ var commands = []cmdHelp{
 	{name: "sudo", group: "Run on hosts", summary: "Run a command as root on a host (password entered for you)",
 		usage: []string{"sudo <host> -- <command> [args...]"},
 		about: "Runs the command over ssh with sudo. The running daemon enters the host's stored sudo password " +
-			"itself: it is never printed or passed to you, which makes this safe for AI agents and scripts. " +
+			"itself: it is never printed or passed to you, so AI agents and scripts can use sudo without being handed it. " +
 			"stdin is passed through, there is no terminal, and the exit code is the command's (255: ssh failed). " +
 			"<host> is the host name (as in sshvault list hosts and the ssh config) or its address. " +
-			"For pipes or redirects on the host use sh -c. Turned off with the sudoCommand setting.",
+			"For pipes or redirects on the host use sh -c. ssh uses only the generated config and needs the host key " +
+			"in known_hosts already (connect once with plain ssh). Turned off with the sudoCommand setting.",
 		example: []string{
 			"sshvault sudo web -- systemctl restart nginx",
 			"sshvault sudo web -- sh -c 'journalctl -u nginx -n 50 --no-pager | grep error'",
@@ -123,6 +124,7 @@ var commands = []cmdHelp{
 			{"--api-key", "ask for a tmx_ API key instead of the password"},
 			{"--direction D", "two-way (default), push or pull"},
 			{"--interval S", "seconds between daemon syncs (default 300)"},
+			{"--allow-http", "permit a plain http URL to another machine (unencrypted)"},
 		},
 		example: []string{"sshvault termix setup --url https://termix.example.com --user me"}},
 	{name: "sync", group: "Termix", summary: "Sync with Termix now",

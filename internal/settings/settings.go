@@ -21,6 +21,7 @@ type Termix struct {
 	Direction       string `json:"direction"` // two-way | push | pull
 	IntervalSeconds int    `json:"intervalSeconds"`
 	SyncDeletions   bool   `json:"syncDeletions"` // deleting on one side deletes on the other (like sync --prune)
+	AllowHTTP       bool   `json:"allowHttp"`     // permit a plain http URL to another machine
 }
 
 type Settings struct {
