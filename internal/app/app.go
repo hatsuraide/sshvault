@@ -82,6 +82,9 @@ func TermixConnect(t settings.Termix, totp func() (string, error)) (*termix.Clie
 	if t.URL == "" {
 		return nil, fmt.Errorf("termix is not configured (run: sshvault termix setup --url URL --user NAME)")
 	}
+	if err := CheckURL(t); err != nil {
+		return nil, err
+	}
 	pw, key := TermixSecret(t)
 	if pw == "" && key == "" {
 		return nil, fmt.Errorf("no Termix password in keyring (run: sshvault termix setup)")
@@ -91,6 +94,9 @@ func TermixConnect(t settings.Termix, totp func() (string, error)) (*termix.Clie
 
 // SaveTermixSecret verifies the login and stores the secret in the keyring.
 func SaveTermixSecret(t settings.Termix, secret string, totp func() (string, error)) error {
+	if err := CheckURL(t); err != nil {
+		return err
+	}
 	pw, key := secret, ""
 	if strings.HasPrefix(secret, "tmx_") {
 		pw, key = "", secret
@@ -141,6 +147,16 @@ func RunSync(st *vault.Store, cfg settings.Settings, o termix.Options, totp func
 		}
 	}
 	return res, work, nil
+}
+
+// CheckURL refuses a plain http Termix URL to another machine unless the
+// setting allows it: the login secret and every synced key would travel
+// unencrypted.
+func CheckURL(t settings.Termix) error {
+	if InsecureURL(t.URL) && !t.AllowHTTP {
+		return fmt.Errorf("the Termix URL uses plain http, which sends your login and keys unencrypted; use https (or set termix.allowHttp in the settings)")
+	}
+	return nil
 }
 
 // InsecureURL reports whether the Termix URL sends the password over plain

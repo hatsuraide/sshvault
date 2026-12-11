@@ -60,9 +60,11 @@ type model struct {
 	filter    string
 	filtering bool
 	reveal    bool
-	confirm   string // pending delete: entry ID
-	copyMenu  bool   // "c" was pressed: the next key picks what to copy
-	clipSeq   int    // last copied secret, cleared from the clipboard later
+	confirm   string    // pending delete: entry ID
+	copyMenu  bool      // "c" was pressed: the next key picks what to copy
+	clipSeq   int       // last copied secret, cleared from the clipboard later
+	clipHash  string    // sha256 of that secret ("" once cleared)
+	clipUntil time.Time // when it is cleared
 	notice    string
 	err       string
 
@@ -123,7 +125,10 @@ func Run(cfg settings.Settings) error {
 			st, _ = vault.Open(cfg.VaultPath, pw)
 		}
 	}
-	_, err := tea.NewProgram(newModel(cfg, st), tea.WithAltScreen()).Run()
+	final, err := tea.NewProgram(newModel(cfg, st), tea.WithAltScreen()).Run()
+	if fm, ok := final.(model); ok && fm.clipHash != "" {
+		clearClipboardLater(fm.clipHash, fm.clipUntil)
+	}
 	return err
 }
 
@@ -315,8 +320,9 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, fetchStatus(m.cfg)
 	case clipClearMsg:
-		if int(msg) == m.clipSeq { // nothing newer was copied meanwhile
-			_ = clipboardWrite("")
+		if int(msg) == m.clipSeq && m.clipHash != "" { // nothing newer was copied meanwhile
+			clearIfOurs(m.clipHash)
+			m.clipHash = ""
 		}
 	case syncDoneMsg:
 		m.syncing, m.syncRes, m.syncDry = false, msg.res, msg.dry

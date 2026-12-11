@@ -58,62 +58,146 @@ const SudoHint = "# Run a command as root on a host: sshvault sudo <Host> -- <co
 	"# (sshvault enters the sudo password itself; it is never shown.)\n"
 
 type item struct {
-	e     *vault.Entry
-	alias string
-	addr  string // HostName repeated as a Host pattern, so `ssh <address>` matches too
+	e       *vault.Entry
+	alias   string
+	addr    string   // HostName repeated as a Host pattern, so `ssh <address>` matches too
+	pats    []string // the host's own valid patterns that are kept
+	dropped []string // notes on patterns left out
 }
 
 // plan picks the hosts that are rendered: specific ones (with a HostName and a
 // unique alias) and pattern-only ones. Invalid hosts are reported in skipped.
 func plan(doc *vault.Document) (specific, generic []item, skipped [][2]string) {
-	used := map[string]bool{}
+	used := map[string]bool{} // lower case: ssh matches host names case-insensitively
 	for _, h := range doc.Live(vault.KindHost) {
 		if h.Hostname != "" && !vault.ValidHostname(h.Hostname) {
 			skipped = append(skipped, [2]string{Alias(h.Name), "invalid hostname"})
 			continue
 		}
-		if user := effectiveUser(doc, h); user != "" && !vault.ValidUser(user) {
+		if user := EffectiveUser(doc, h); user != "" && !vault.ValidUser(user) {
 			skipped = append(skipped, [2]string{Alias(h.Name), "invalid user"})
 			continue
 		}
-		it := item{e: h}
+		it := item{e: h, pats: validPatterns(h.Patterns)}
 		if h.Hostname != "" {
 			base := Alias(h.Name)
 			it.alias = base
-			for n := 2; used[it.alias]; n++ {
+			for n := 2; used[strings.ToLower(it.alias)]; n++ {
 				it.alias = fmt.Sprintf("%s-%d", base, n)
 			}
-			used[it.alias] = true
+			used[strings.ToLower(it.alias)] = true
 			specific = append(specific, it)
-		} else if len(validPatterns(h.Patterns)) > 0 {
+		} else if len(it.pats) > 0 {
 			generic = append(generic, it)
 		}
 	}
 	addAddresses(specific, generic)
+	dropOverlaps(specific)
 	return
 }
 
+// Two blocks matching one name mix their options (ssh takes the first value
+// of each option from every matching block), so ssh to one host could get
+// another host's address, user, key or jump host. The two functions below keep
+// the blocks of specific hosts from matching each other's names.
+
 // addAddresses lets each specific host also match its HostName. An address is
-// only added when exactly one host has it and it is not already the alias or
-// a pattern of any host: two blocks matching one name would mix their options
-// (ssh takes the first value of each option from every matching block).
+// only added when exactly one host has it and it is not another host's name
+// or literal pattern. (Wildcard patterns of other hosts give way: see
+// dropOverlaps.)
 func addAddresses(specific, generic []item) {
 	count := map[string]int{}
-	taken := map[string]bool{}
 	for _, it := range append(append([]item{}, specific...), generic...) {
 		count[strings.ToLower(it.e.Hostname)]++
-		taken[strings.ToLower(it.alias)] = true
-		for _, p := range it.e.Patterns {
-			taken[strings.ToLower(p)] = true
-		}
 	}
 	for i := range specific {
 		h := specific[i].e.Hostname
-		k := strings.ToLower(h)
-		if count[k] == 1 && !taken[k] && !strings.ContainsAny(h, "*?!,") {
+		if count[strings.ToLower(h)] != 1 || strings.ContainsAny(h, "*?!,") || strings.EqualFold(h, specific[i].alias) {
+			continue
+		}
+		clash := false
+		for j, o := range append(append([]item{}, specific...), generic...) {
+			if j == i {
+				continue
+			}
+			if strings.EqualFold(o.alias, h) || containsFold(o.pats, h) {
+				clash = true
+				break
+			}
+		}
+		if !clash {
 			specific[i].addr = h
 		}
 	}
+}
+
+// dropOverlaps removes a specific host's pattern when it also matches the
+// alias or address of another specific host. Pattern-only hosts are left
+// alone: they are meant to add defaults to many hosts (they come last).
+func dropOverlaps(specific []item) {
+	for i := range specific {
+		var keep []string
+		for _, p := range specific[i].pats {
+			hit := ""
+			if !strings.HasPrefix(p, "!") {
+				for j, o := range specific {
+					if j == i {
+						continue
+					}
+					if globMatch(p, o.alias) || (o.addr != "" && globMatch(p, o.addr)) {
+						hit = o.alias
+						break
+					}
+				}
+			}
+			if hit != "" {
+				specific[i].dropped = append(specific[i].dropped, fmt.Sprintf("pattern %q left out: it also matches host %s", p, hit))
+				continue
+			}
+			keep = append(keep, p)
+		}
+		specific[i].pats = keep
+	}
+}
+
+func containsFold(list []string, s string) bool {
+	for _, x := range list {
+		if strings.EqualFold(x, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// globMatch is ssh's pattern match: * is any run of characters, ? exactly
+// one, case-insensitive.
+func globMatch(pat, s string) bool {
+	pat, s = strings.ToLower(pat), strings.ToLower(s)
+	var m func(p, s string) bool
+	m = func(p, s string) bool {
+		for len(p) > 0 {
+			switch p[0] {
+			case '*':
+				for k := 0; k <= len(s); k++ {
+					if m(p[1:], s[k:]) {
+						return true
+					}
+				}
+				return false
+			case '?':
+				if s == "" {
+					return false
+				}
+			default:
+				if s == "" || s[0] != p[0] {
+					return false
+				}
+			}
+			p, s = p[1:], s[1:]
+		}
+		return s == ""
+	}
+	return m(pat, s)
 }
 
 // Aliases maps host IDs to the Host alias they get in the rendered config.
@@ -152,8 +236,12 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 		if it.addr != "" {
 			pats = append(pats, it.addr)
 		}
-		pats = append(pats, validPatterns(h.Patterns)...)
-		fmt.Fprintf(&b, "\nHost %s\n", strings.Join(pats, " "))
+		pats = append(pats, it.pats...)
+		b.WriteString("\n")
+		for _, n := range it.dropped {
+			fmt.Fprintf(&b, "# %s\n", n)
+		}
+		fmt.Fprintf(&b, "Host %s\n", strings.Join(pats, " "))
 		if it.alias != "" && h.SudoPassword != "" {
 			fmt.Fprintf(&b, "    # sudo: sshvault sudo %s -- <command>\n", it.alias)
 		}
@@ -163,7 +251,7 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 		if h.Port > 0 && h.Port != 22 && h.Port < 65536 {
 			fmt.Fprintf(&b, "    Port %d\n", h.Port)
 		}
-		if user := effectiveUser(doc, h); user != "" {
+		if user := EffectiveUser(doc, h); user != "" {
 			fmt.Fprintf(&b, "    User %s\n", user)
 		}
 		if c := doc.Get(h.CredentialID); c != nil && !c.Deleted && c.CredType == vault.CredKey {
@@ -178,7 +266,8 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 	return b.String()
 }
 
-func effectiveUser(doc *vault.Document, h *vault.Entry) string {
+// EffectiveUser is the login user of h: its own, else its credential's.
+func EffectiveUser(doc *vault.Document, h *vault.Entry) string {
 	if h.User != "" {
 		return h.User
 	}
@@ -261,11 +350,23 @@ func writeIfChanged(path string, data []byte, mode os.FileMode) error {
 	if old, err := os.ReadFile(path); err == nil && string(old) == string(data) {
 		return nil
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, mode); err != nil {
+	// a unique temp file: the daemon and the CLI may write at the same time
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.Write(data)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(f.Name())
+		return err
+	}
+	return os.Rename(f.Name(), path)
 }
 
 var _ = sort.Strings

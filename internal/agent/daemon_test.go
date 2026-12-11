@@ -323,3 +323,22 @@ func TestLockIsNotAutoUnlocked(t *testing.T) {
 		t.Fatal("auto-unlock stays off after an explicit unlock")
 	}
 }
+
+// Stopping the daemon must not leave the lock marker behind: the next start
+// unlocks from the keyring as usual.
+func TestShutdownDoesNotHoldTheLock(t *testing.T) {
+	dir, p, _ := mkVault(t)
+	t.Setenv("SSHVAULT_PASSPHRASE", "pw")
+	cfg := cfgFor(dir, p, "own", "")
+	d := New(cfg)
+	d.tryAutoUnlock()
+	d.Shutdown()
+	if _, err := os.Lstat(heldPath(cfg.Agent.Socket)); err == nil {
+		t.Fatal("shutdown wrote the lock marker")
+	}
+	d2 := New(cfg)
+	d2.tryAutoUnlock()
+	if d2.Locked() {
+		t.Fatal("restart after shutdown stayed locked")
+	}
+}

@@ -27,9 +27,15 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
         run: |
           go build -ldflags "-s -w -X main.version=${GITHUB_REF_NAME#v}" -o "sshvault-linux-${{ matrix.goarch }}" ./cmd/sshvault
+      - name: Sign
+        # installed daemons only accept a binary with a valid signature
+        env:
+          SSHVAULT_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: go run ./tools/sign "$GITHUB_REF_NAME" "sshvault-linux-${{ matrix.goarch }}"
       - name: Upload to release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum "sshvault-linux-${{ matrix.goarch }}" > "sshvault-linux-${{ matrix.goarch }}.sha256"
-          gh release upload "$GITHUB_REF_NAME" "sshvault-linux-${{ matrix.goarch }}" "sshvault-linux-${{ matrix.goarch }}.sha256" --clobber
+          f="sshvault-linux-${{ matrix.goarch }}"
+          sha256sum "$f" > "$f.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$f" "$f.sha256" "$f.sig" --clobber

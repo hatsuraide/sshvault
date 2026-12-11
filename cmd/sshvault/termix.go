@@ -15,7 +15,7 @@ func runTermix(args []string) error {
 	if len(args) == 0 || args[0] != "setup" {
 		return usageErr("termix")
 	}
-	f := parseFlags(args[1:], "api-key")
+	f := parseFlags(args[1:], "api-key", "allow-http")
 	cfg, err := settings.Load()
 	if err != nil {
 		return err
@@ -38,6 +38,12 @@ func runTermix(args []string) error {
 	}
 	if t.URL == "" || t.Username == "" {
 		return fmt.Errorf("--url and --user are required")
+	}
+	if f.on["allow-http"] {
+		t.AllowHTTP = true
+	}
+	if err := app.CheckURL(t); err != nil {
+		return err
 	}
 	if app.InsecureURL(t.URL) {
 		fmt.Fprintln(os.Stderr, "warning: this URL uses plain http; your password/API key and all synced keys travel unencrypted. Use https.")

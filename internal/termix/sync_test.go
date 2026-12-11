@@ -553,3 +553,20 @@ func TestInfoActionsAreNotChanges(t *testing.T) {
 		t.Fatalf("a remote delete is a change: %s", verbs(r2))
 	}
 }
+
+// A Termix host with the same name but another address is a different
+// machine: it is not linked, so the local sudo password is not uploaded to it
+// and the local address is not replaced.
+func TestSameNameOtherAddressIsNotLinked(t *testing.T) {
+	d := vault.NewDocument()
+	d.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "db", Hostname: "10.0.0.2", SudoPassword: "local-only"})
+	f := newFake()
+	f.CreateHost(map[string]any{"name": "db", "ip": "192.168.9.9", "port": float64(22), "username": "x"})
+	run(t, d, f, Options{})
+	if h := d.Get("h"); h.Hostname != "10.0.0.2" || h.TermixID == 1 {
+		t.Fatalf("linked by name: %+v", h)
+	}
+	if f.hosts[1]["sudoPassword"] != nil || f.hosts[1]["ip"] != "192.168.9.9" {
+		t.Fatalf("other machine changed: %v", f.hosts[1])
+	}
+}

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hatsuraide/sshvault/internal/keyring"
@@ -36,6 +37,10 @@ func CtlPath(agentSock string) string { return agentSock + ".ctl" }
 func heldPath(agentSock string) string { return agentSock + ".locked" }
 
 const pushTimeout = 10 * time.Second
+
+// pushLifetime is the lifetime of keys pushed into another agent; they are
+// pushed again every pushLifetime/2 while unlocked.
+const pushLifetime = time.Hour
 
 type Daemon struct {
 	cfg settings.Settings
@@ -63,7 +68,7 @@ type Daemon struct {
 	lastSync     time.Time
 	lastSyncErr  string
 
-	SSHBinary string // ssh used by `sshvault sudo` (tests set a fake); default "ssh"
+	SSHBinary string // ssh used by `sshvault sudo` (tests set a fake); default: see sshCandidates
 
 	Version    string // reported in status
 	updateNote string // last auto-update result, reported in status
@@ -166,12 +171,19 @@ func (d *Daemon) Move(path string) error {
 // failure is reported, but the daemon is locked either way. It stays locked
 // (no keyring auto-unlock) until Unlock is called or the daemon restarts.
 func (d *Daemon) Lock() error {
-	d.mu.Lock()
-	d.pass, d.store, d.keys, d.stamp, d.lastAuto, d.held = "", nil, nil, "", "", true
-	d.mu.Unlock()
 	if err := os.WriteFile(heldPath(d.cfg.Agent.Socket), nil, 0o600); err != nil {
 		log.Printf("lock will not survive a daemon restart: %v", err)
 	}
+	return d.forget(true)
+}
+
+// forget drops the passphrase and keys and removes pushed keys; held keeps
+// auto-unlock off afterwards. Shutdown uses it without writing the marker, so
+// a restart (settings saved, update) unlocks from the keyring as before.
+func (d *Daemon) forget(held bool) error {
+	d.mu.Lock()
+	d.pass, d.store, d.keys, d.stamp, d.lastAuto, d.held = "", nil, nil, "", "", held
+	d.mu.Unlock()
 	return d.syncPush()
 }
 
@@ -275,6 +287,9 @@ func (d *Daemon) syncPush() error {
 		if err != nil {
 			continue
 		}
+		// pushed keys expire, so they do not outlive a daemon that is killed
+		// without cleaning up; the watcher pushes them again before that
+		a.LifetimeSecs = uint32(pushLifetime / time.Second)
 		if err := cl.Add(a); err != nil {
 			if firstErr == nil {
 				firstErr = fmt.Errorf("push %q: %w", a.Comment, err)
@@ -340,6 +355,11 @@ func listen(path string) (net.Listener, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
+	// others must not be able to swap the socket: refuse a directory they can
+	// write to, unless it is sticky (like /tmp: only the owner may replace it)
+	if fi, err := os.Stat(filepath.Dir(path)); err == nil && fi.Mode().Perm()&0o022 != 0 && fi.Mode()&os.ModeSticky == 0 {
+		return nil, fmt.Errorf("%s is writable by other users: choose another agent.socket", filepath.Dir(path))
+	}
 	if fi, err := os.Lstat(path); err == nil {
 		if fi.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket: refusing to remove it (check agent.socket in the settings)", path)
@@ -350,11 +370,48 @@ func listen(path string) (net.Listener, error) {
 		}
 		os.Remove(path)
 	}
+	// the socket is created 0600 (no window in which others could connect)
+	old := syscall.Umask(0o177)
 	l, err := net.Listen("unix", path)
+	syscall.Umask(old)
 	if err != nil {
 		return nil, err
 	}
 	return l, os.Chmod(path, 0o600)
+}
+
+// peerCred returns the credentials of the process on the other end of c.
+func peerCred(c net.Conn) *syscall.Ucred {
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		return nil
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return nil
+	}
+	var cred *syscall.Ucred
+	raw.Control(func(fd uintptr) {
+		if u, err := syscall.GetsockoptUcred(int(fd), syscall.SOL_SOCKET, syscall.SO_PEERCRED); err == nil {
+			cred = u
+		}
+	})
+	return cred
+}
+
+func peerPID(c net.Conn) int {
+	if u := peerCred(c); u != nil {
+		return int(u.Pid)
+	}
+	return 0
+}
+
+// sameUser is true if c comes from a process of the user the daemon runs as
+// (or root). The socket modes already ensure this; this guards against a
+// socket path in a directory others can reach.
+func sameUser(c net.Conn) bool {
+	u := peerCred(c)
+	return u != nil && (int(u.Uid) == os.Getuid() || u.Uid == 0)
 }
 
 // Run serves until the process is killed or Shutdown is called.
@@ -387,6 +444,9 @@ func (d *Daemon) Run() error {
 		}
 		go func() {
 			defer c.Close()
+			if !sameUser(c) {
+				return
+			}
 			_ = agent.ServeAgent(proxy{d}, c)
 		}()
 	}
@@ -395,7 +455,7 @@ func (d *Daemon) Run() error {
 // Shutdown locks the daemon (removing pushed keys), closes the listeners and
 // removes the sockets. Call it from a signal handler.
 func (d *Daemon) Shutdown() {
-	if err := d.Lock(); err != nil {
+	if err := d.forget(true); err != nil {
 		log.Printf("shutdown: %v", err)
 	}
 	d.mu.Lock()
@@ -450,6 +510,7 @@ func (d *Daemon) tryAutoUnlock() {
 // watch reloads when the vault file changes (file sync, CLI edits) and
 // retries the keyring while locked (the keyring may come up after the daemon).
 func (d *Daemon) watch() {
+	lastPush := time.Now()
 	for range time.Tick(2 * time.Second) {
 		d.mu.Lock()
 		locked, stamp, pass, path := d.store == nil, d.stamp, d.pass, d.cfg.VaultPath
@@ -457,6 +518,12 @@ func (d *Daemon) watch() {
 		if locked {
 			d.tryAutoUnlock()
 			continue
+		}
+		if time.Since(lastPush) > pushLifetime/2 {
+			lastPush = time.Now()
+			if err := d.syncPush(); err != nil {
+				log.Printf("push: %v", err)
+			}
 		}
 		if cur := fileStamp(path); cur == "" || cur == stamp {
 			continue
@@ -564,6 +631,9 @@ func (d *Daemon) serveCtl(l net.Listener) {
 		}
 		go func() {
 			defer c.Close()
+			if !sameUser(c) {
+				return
+			}
 			c.SetDeadline(time.Now().Add(30 * time.Second))
 			req, files, rest, err := readCtlReq(c)
 			if err != nil {

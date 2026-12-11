@@ -55,6 +55,8 @@ func run(args []string) error {
 		return runUpdate(args[1:])
 	case "tui":
 		return runTUI()
+	case tui.ClipClearCommand: // started by the TUI on exit; not for users
+		return tui.ClipClearHelper()
 	case "help", "--help", "-h":
 		return runHelp(os.Stdout, args[1:])
 	}

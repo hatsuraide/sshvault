@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
@@ -23,6 +22,7 @@ func fakeSudo(t *testing.T, dir string) {
 	script := `#!/bin/sh
 case "$1" in
 -S) IFS= read -r got
+    echo "pam debug: got $got" >&2
     if [ "$got" = "` + sudoPW + `" ]; then : > "` + dir + `/ts"; exit 0; fi
     echo "Sorry, try again." >&2; exit 1 ;;
 -n) shift; shift
@@ -41,9 +41,11 @@ exit 2
 
 // The remote command works under the usual login shells, keeps arguments
 // intact, and gives the command the caller's stdin without the password.
+const rdy = "sshvault-ready-test"
+
 func TestSudoRemoteCommand(t *testing.T) {
 	args := []string{"sh", "-c", `cat; printf '[%s]' "$@"`, "x", "it's here", `a\b $HOME "q"`}
-	want := "input-data[it's here][a\\b $HOME \"q\"]"
+	want := rdy + "\ninput-data[it's here][a\\b $HOME \"q\"]"
 	for _, shell := range []string{"sh", "bash", "zsh"} {
 		if _, err := exec.LookPath(shell); err != nil {
 			continue
@@ -51,7 +53,7 @@ func TestSudoRemoteCommand(t *testing.T) {
 		t.Run(shell, func(t *testing.T) {
 			dir := t.TempDir()
 			fakeSudo(t, dir)
-			cmd := exec.Command(shell, "-c", sudoRemoteCommand(args))
+			cmd := exec.Command(shell, "-c", sudoRemoteCommand(rdy, args))
 			cmd.Stdin = strings.NewReader(sudoPW + "\ninput-data")
 			out, err := cmd.CombinedOutput()
 			if err != nil || string(out) != want {
@@ -66,10 +68,10 @@ func TestSudoRemoteCommandPasswordCases(t *testing.T) {
 	t.Run("wrong password", func(t *testing.T) {
 		dir := t.TempDir()
 		fakeSudo(t, dir)
-		cmd := exec.Command("sh", "-c", sudoRemoteCommand(cat))
+		cmd := exec.Command("sh", "-c", sudoRemoteCommand(rdy, cat))
 		cmd.Stdin = strings.NewReader("wrong\nx")
 		out, err := cmd.CombinedOutput()
-		if err == nil || !strings.Contains(string(out), "did not accept the stored password") || strings.Contains(string(out), "x") {
+		if err == nil || !strings.Contains(string(out), "did not accept the stored password") || strings.Contains(string(out), "x") || strings.Contains(string(out), "wrong") {
 			t.Fatalf("got %q (%v)", out, err)
 		}
 	})
@@ -77,16 +79,16 @@ func TestSudoRemoteCommandPasswordCases(t *testing.T) {
 		dir := t.TempDir()
 		fakeSudo(t, dir)
 		os.WriteFile(filepath.Join(dir, "NOPASSWD"), nil, 0o644)
-		cmd := exec.Command("sh", "-c", sudoRemoteCommand(cat))
+		cmd := exec.Command("sh", "-c", sudoRemoteCommand(rdy, cat))
 		cmd.Stdin = strings.NewReader("\nhello")
-		if out, err := cmd.CombinedOutput(); err != nil || string(out) != "hello" {
+		if out, err := cmd.CombinedOutput(); err != nil || string(out) != rdy+"\nhello" {
 			t.Fatalf("got %q (%v)", out, err)
 		}
 	})
 	t.Run("no password stored, password needed", func(t *testing.T) {
 		dir := t.TempDir()
 		fakeSudo(t, dir)
-		cmd := exec.Command("sh", "-c", sudoRemoteCommand(cat))
+		cmd := exec.Command("sh", "-c", sudoRemoteCommand(rdy, cat))
 		cmd.Stdin = strings.NewReader("\n")
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "a password is required") {
 			t.Fatalf("got %q (%v)", out, err)
@@ -94,27 +96,29 @@ func TestSudoRemoteCommandPasswordCases(t *testing.T) {
 	})
 }
 
-func TestRedactor(t *testing.T) {
+// The ready line is cut out of the output, wherever the writes split it, and
+// output before it is kept.
+func TestReadyWriter(t *testing.T) {
 	var b bytes.Buffer
-	r := newRedactor(&b, "hunter2")
-	in := "a hunter2 b hunt" + "er2 c hunter"
-	for i := 0; i < len(in); i++ { // byte by byte: the secret is split across writes
-		r.Write([]byte{in[i]})
+	r := newReadyWriter(&b, "RDY-1")
+	for _, part := range []string{"motd\nRD", "Y-", "1\nout", "put\n"} {
+		r.Write([]byte(part))
+	}
+	select {
+	case <-r.ready:
+	default:
+		t.Fatal("ready not signalled")
 	}
 	r.Close()
-	if got, want := b.String(), "a **** b **** c hunter"; got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	if b.String() != "motd\noutput\n" {
+		t.Fatalf("got %q", b.String())
 	}
-	// held-back bytes appear after a pause (prompts without a newline)
 	b.Reset()
-	r = newRedactor(&b, "hunter2")
-	r.Write([]byte("Continue? [Y/n] "))
-	time.Sleep(400 * time.Millisecond)
-	r.mu.Lock()
-	got := b.String()
-	r.mu.Unlock()
-	if got != "Continue? [Y/n] " {
-		t.Fatalf("prompt not flushed: %q", got)
+	r = newReadyWriter(&b, "RDY-1")
+	r.Write([]byte("ssh: connect failed\n"))
+	r.Close()
+	if b.String() != "ssh: connect failed\n" {
+		t.Fatalf("held output lost: %q", b.String())
 	}
 }
 
@@ -158,12 +162,14 @@ exec sh -c "$last"
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", SudoPassword: sudoPW})
+	st.Doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Port: 2222, User: "admin", SudoPassword: sudoPW})
 	if err := st.Save(); err != nil {
 		t.Fatal(err)
 	}
 	cfg := cfgFor(dir, p, "own", "")
 	cfg.SudoCommand = true
+	cfg.SSHConfigPath = filepath.Join(dir, "sshvault.conf")
+	os.WriteFile(cfg.SSHConfigPath, []byte("# generated\n"), 0o600)
 	d := New(cfg)
 	d.SSHBinary = fakeSSH
 	l, err := net.Listen("unix", CtlPath(cfg.Agent.Socket))
@@ -199,14 +205,10 @@ exec sh -c "$last"
 	if err != nil || code != 3 || out != "piped\n" {
 		t.Fatalf("got code %d out %q err %v", code, out, err)
 	}
-	if log, _ := os.ReadFile(sshLog); !strings.HasPrefix(string(log), cfg.Agent.Socket+" -T -o BatchMode=yes") || !strings.Contains(string(log), " TINASHA exec ") {
-		t.Fatalf("ssh called as %q", log)
-	}
-
-	// the command can print the password only if it already knows it, and
-	// then it is masked
-	if _, out, _, _ := run("TINASHA", "", "echo", "pw is "+sudoPW); out != "pw is ****\n" {
-		t.Fatalf("not redacted: %q", out)
+	// only the generated config, and the entry's address/port/user pinned
+	want := cfg.Agent.Socket + " -F " + cfg.SSHConfigPath + " -T -o BatchMode=yes -o ClearAllForwardings=yes -o StrictHostKeyChecking=yes -o HostName=tinasha.lan -o Port=2222 -o User=admin TINASHA exec "
+	if log, _ := os.ReadFile(sshLog); !strings.HasPrefix(string(log), want) {
+		t.Fatalf("ssh called as\n%q\nwant prefix\n%q", log, want)
 	}
 
 	if _, _, _, err := run("nope", "", "true"); err == nil || !strings.Contains(err.Error(), `no host "nope"`) {
@@ -218,15 +220,4 @@ exec sh -c "$last"
 	if _, _, _, err := run("TINASHA", "", "true"); err == nil || !strings.Contains(err.Error(), "turned off") {
 		t.Fatalf("setting off: %v", err)
 	}
-}
-
-// Complete lines are written at once; only the end of an unfinished line waits.
-func TestRedactorPassesLines(t *testing.T) {
-	var b bytes.Buffer
-	r := newRedactor(&b, "hunter2")
-	r.Write([]byte("line one\nab"))
-	if b.String() != "line one\n" {
-		t.Fatalf("got %q", b.String())
-	}
-	r.Close()
 }

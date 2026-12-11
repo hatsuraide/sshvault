@@ -1,9 +1,13 @@
 package tui
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aymanbagabas/go-osc52/v2"
@@ -13,8 +17,10 @@ import (
 
 // clipboardWrite puts s on the clipboard ("" clears it). It uses wl-copy,
 // xclip or xsel when available and falls back to the terminal (OSC 52, which
-// also works over ssh). Replaced in tests.
-var clipboardWrite = func(s string) error {
+// also works over ssh). sensitive asks clipboard managers not to keep it in
+// their history (wl-copy --sensitive; KDE's password hint for xclip).
+// Replaced in tests.
+var clipboardWrite = func(s string, sensitive bool) error {
 	run := func(name string, args ...string) (bool, error) {
 		p, err := exec.LookPath(name)
 		if err != nil {
@@ -25,12 +31,22 @@ var clipboardWrite = func(s string) error {
 		return true, c.Run()
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		args := []string{}
-		if s == "" {
-			args = []string{"--clear"}
-		}
-		if ok, err := run("wl-copy", args...); ok {
-			return err
+		switch {
+		case s == "":
+			if ok, err := run("wl-copy", "--clear"); ok {
+				return err
+			}
+		case sensitive:
+			if ok, err := run("wl-copy", "--sensitive"); ok && err == nil {
+				return nil
+			} else if ok { // older wl-copy without --sensitive
+				_, err = run("wl-copy")
+				return err
+			}
+		default:
+			if ok, err := run("wl-copy"); ok {
+				return err
+			}
 		}
 	}
 	if os.Getenv("DISPLAY") != "" {
@@ -50,6 +66,92 @@ var clipboardWrite = func(s string) error {
 	}
 	_, err := seq.WriteTo(os.Stdout)
 	return err
+}
+
+// clipboardRead returns the clipboard text; ok is false when it cannot be
+// read (terminal clipboard only). Replaced in tests.
+var clipboardRead = func() (string, bool) {
+	run := func(name string, args ...string) (string, bool) {
+		p, err := exec.LookPath(name)
+		if err != nil {
+			return "", false
+		}
+		out, err := exec.Command(p, args...).Output()
+		if err != nil {
+			return "", true // empty or not text: certainly not our secret
+		}
+		return string(out), true
+	}
+	if os.Getenv("WAYLAND_DISPLAY") != "" {
+		if s, ok := run("wl-paste", "--no-newline"); ok {
+			return s, true
+		}
+	}
+	if os.Getenv("DISPLAY") != "" {
+		if s, ok := run("xclip", "-selection", "clipboard", "-o"); ok {
+			return s, true
+		}
+		if s, ok := run("xsel", "--clipboard", "--output"); ok {
+			return s, true
+		}
+	}
+	return "", false
+}
+
+func clipHash(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:])
+}
+
+// clearIfOurs clears the clipboard if it still holds the secret with this
+// hash, so whatever the user copied since is left alone. A clipboard that
+// cannot be read is cleared anyway.
+func clearIfOurs(hash string) {
+	if cur, ok := clipboardRead(); ok && clipHash(cur) != hash {
+		return
+	}
+	_ = clipboardWrite("", false)
+}
+
+// clearClipboardLater makes sure a copied secret is cleared when the TUI exits
+// before the timer: a detached helper (this binary) waits out the rest of the
+// time. The hash travels on its stdin, not in argv, which others can read.
+// Without a readable clipboard the helper could not check what it clears, so
+// the clipboard is cleared right away.
+func clearClipboardLater(hash string, at time.Time) {
+	if _, ok := clipboardRead(); !ok {
+		clearIfOurs(hash)
+		return
+	}
+	exe, err := os.Executable()
+	if err == nil {
+		c := exec.Command(exe, ClipClearCommand)
+		c.Stdin = strings.NewReader(fmt.Sprintf("%s %d\n", hash, at.Unix()))
+		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err = c.Start(); err == nil {
+			_ = c.Process.Release()
+			return
+		}
+	}
+	clearIfOurs(hash)
+}
+
+// ClipClearCommand is the hidden CLI command that runs ClipClearHelper.
+const ClipClearCommand = "__clip-clear"
+
+// ClipClearHelper reads "<hash> <unix time>" from stdin, waits until then and
+// clears the clipboard if it still holds that secret.
+func ClipClearHelper() error {
+	var hash string
+	var at int64
+	if _, err := fmt.Fscan(os.Stdin, &hash, &at); err != nil {
+		return err
+	}
+	if d := time.Until(time.Unix(at, 0)); d > 0 {
+		time.Sleep(min(d, clipClearAfter))
+	}
+	clearIfOurs(hash)
+	return nil
 }
 
 // clipClearAfter is how long a copied secret stays on the clipboard.
@@ -85,7 +187,7 @@ func copyItems(e *vault.Entry) []copyItem {
 
 func (m model) copy(it copyItem) (tea.Model, tea.Cmd) {
 	m.copyMenu = false
-	if err := clipboardWrite(it.val); err != nil {
+	if err := clipboardWrite(it.val, it.secret); err != nil {
 		return m.fail(err)
 	}
 	m.notice = it.what + " copied"
@@ -93,6 +195,7 @@ func (m model) copy(it copyItem) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.clipSeq++
+	m.clipHash, m.clipUntil = clipHash(it.val), time.Now().Add(clipClearAfter)
 	m.notice += ", the clipboard is cleared in 30 s"
 	seq := m.clipSeq
 	return m, tea.Tick(clipClearAfter, func(time.Time) tea.Msg { return clipClearMsg(seq) })

@@ -109,22 +109,48 @@ func (d *Document) Find(ref string) *Entry {
 	return nil
 }
 
+// nextStamp is the time for a change to an entry last stamped prev: now, or
+// just after prev if that is later. A copy stamped in the future (a device or
+// server with a fast clock) must not win over the edit that replaces it, or
+// edits and deletes would be undone by the next merge.
+func nextStamp(prev time.Time) time.Time {
+	now := time.Now().UTC()
+	if !now.After(prev) {
+		return prev.Add(time.Microsecond).UTC()
+	}
+	return now
+}
+
+// NotAfterNow clamps a timestamp from elsewhere (a Termix server) to now.
+func NotAfterNow(t time.Time) time.Time {
+	if now := time.Now().UTC(); t.After(now) {
+		return now
+	}
+	return t.UTC()
+}
+
 // Put inserts or replaces an entry and stamps UpdatedAt.
 func (d *Document) Put(e *Entry) {
-	e.UpdatedAt = time.Now().UTC()
+	prev := e.UpdatedAt
 	for i, old := range d.Entries {
 		if old.ID == e.ID {
+			if old.UpdatedAt.After(prev) {
+				prev = old.UpdatedAt
+			}
+			e.UpdatedAt = nextStamp(prev)
 			d.Entries[i] = e
 			return
 		}
 	}
+	e.UpdatedAt = nextStamp(prev)
 	d.Entries = append(d.Entries, e)
 }
 
-// PutAt is Put with an explicit timestamp (used when adopting remote state).
+// PutAt is Put with an explicit timestamp (used when adopting remote state);
+// a time in the future is clamped to now.
 func (d *Document) PutAt(e *Entry, t time.Time) {
 	d.Put(e)
-	e.UpdatedAt = t.UTC()
+	e.UpdatedAt = NotAfterNow(t)
 }
 
 // Delete turns an entry into a tombstone, dropping its secrets, and clears
@@ -134,8 +160,7 @@ func (d *Document) Delete(id string) bool {
 	if e == nil || e.Deleted {
 		return false
 	}
-	now := time.Now().UTC()
-	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, TermixAccount: e.TermixAccount, Deleted: true, UpdatedAt: now}
+	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, TermixAccount: e.TermixAccount, Deleted: true, UpdatedAt: nextStamp(e.UpdatedAt)}
 	for _, o := range d.Entries {
 		if o.Deleted {
 			continue
@@ -148,7 +173,7 @@ func (d *Document) Delete(id string) bool {
 			o.JumpHost, changed = "", true
 		}
 		if changed {
-			o.UpdatedAt = now
+			o.UpdatedAt = nextStamp(o.UpdatedAt)
 		}
 	}
 	return true
