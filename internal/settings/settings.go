@@ -29,7 +29,8 @@ type Settings struct {
 	KeyringUnlock bool   `json:"keyringUnlock"`
 	SSHConfigPath string `json:"sshConfigPath"`
 	Termix        Termix `json:"termix"`
-	AutoUpdate    bool   `json:"autoUpdate"` // the daemon installs new releases by itself
+	AutoUpdate    bool   `json:"autoUpdate"`  // the daemon installs new releases by itself
+	SudoCommand   bool   `json:"sudoCommand"` // `sshvault sudo` may use stored sudo passwords
 }
 
 func ConfigDir() string {
@@ -66,6 +67,7 @@ func Default() Settings {
 		SSHConfigPath: filepath.Join(h, ".ssh", "config.d", "sshvault.conf"),
 		Termix:        Termix{Direction: "two-way", IntervalSeconds: 300},
 		AutoUpdate:    true,
+		SudoCommand:   true,
 	}
 }
 

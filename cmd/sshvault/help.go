@@ -18,9 +18,21 @@ type cmdHelp struct {
 	example              []string
 }
 
-var groups = []string{"Entries", "Import and export", "Vault and daemon", "Termix", "Setup"}
+var groups = []string{"Run on hosts", "Entries", "Import and export", "Vault and daemon", "Termix", "Setup"}
 
 var commands = []cmdHelp{
+	{name: "sudo", group: "Run on hosts", summary: "Run a command as root on a host (password entered for you)",
+		usage: []string{"sudo <host> -- <command> [args...]"},
+		about: "Runs the command over ssh with sudo. The running daemon enters the host's stored sudo password " +
+			"itself: it is never printed or passed to you, which makes this safe for AI agents and scripts. " +
+			"stdin is passed through, there is no terminal, and the exit code is the command's (255: ssh failed). " +
+			"<host> is the host name (as in sshvault list hosts and the ssh config) or its address. " +
+			"For pipes or redirects on the host use sh -c. Turned off with the sudoCommand setting.",
+		example: []string{
+			"sshvault sudo web -- systemctl restart nginx",
+			"sshvault sudo web -- sh -c 'journalctl -u nginx -n 50 --no-pager | grep error'",
+			"cat nginx.conf | sshvault sudo web -- tee /etc/nginx/nginx.conf",
+		}},
 	{name: "list", group: "Entries", summary: "List hosts and credentials",
 		usage: []string{"list [hosts|credentials]"}},
 	{name: "show", group: "Entries", summary: "Show one entry",
@@ -168,6 +180,7 @@ func printOverview(w io.Writer) {
 	}
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "More about a command: "+hCmd.Render("sshvault help <command>"))
+	fmt.Fprintln(w, "Instructions for AI agents: "+hCmd.Render("sshvault help agents"))
 	fmt.Fprintln(w, hDim.Render("The vault passphrase is prompted, or read from $SSHVAULT_PASSPHRASE."))
 }
 
@@ -208,6 +221,10 @@ func runHelp(w io.Writer, args []string) error {
 		printOverview(w)
 		return nil
 	}
+	if args[0] == "agents" {
+		fmt.Fprint(w, agentNotes)
+		return nil
+	}
 	c := findHelp(args[0])
 	if c == nil {
 		return fmt.Errorf("no command %q (see: sshvault help)", args[0])
@@ -215,6 +232,18 @@ func runHelp(w io.Writer, args []string) error {
 	printCommand(w, c)
 	return nil
 }
+
+// agentNotes is `sshvault help agents`: plain text meant to be pasted into an
+// agent's instruction file (AGENTS.md, CLAUDE.md, ...) as it is.
+const agentNotes = `## SSH hosts and sudo (sshvault)
+
+- Hosts: run ` + "`sshvault list hosts`" + ` or read ~/.ssh/config.d/sshvault.conf. Connect with ` + "`ssh <Host>`" + `, using the Host name exactly as written there (it picks the right key).
+- To run a command as root on a host, use ` + "`sshvault sudo <Host> -- <command>`" + `. It enters the sudo password for you. Never try to read, print or ask for a sudo password, and do not use ` + "`sshvault show --secrets`" + `.
+- There is no terminal: use non-interactive flags (apt-get -y, systemctl --no-pager, journalctl --no-pager).
+- Pipes or redirects on the host: ` + "`sshvault sudo <Host> -- sh -c 'cmd | other > /root/file'`" + `.
+- stdin is passed through: ` + "`cat file | sshvault sudo <Host> -- tee /etc/target`" + `.
+- The exit code is the command's; 255 means ssh could not connect.
+`
 
 // usageErr is the error for wrong arguments: the usage plus where to read more.
 func usageErr(name string) error {

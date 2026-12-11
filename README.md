@@ -37,6 +37,20 @@ ssh web
 
 `sshvault help` lists every command.
 
+## sudo for scripts and AI agents
+
+```sh
+sshvault sudo-password web                       # store the host's sudo password once
+sshvault sudo web -- systemctl restart nginx     # run a command as root
+cat site.conf | sshvault sudo web -- tee /etc/nginx/sites-enabled/site.conf
+```
+
+The daemon runs ssh and enters the sudo password itself. The caller never sees it, which lets
+an agent use sudo without being able to read the password. `sshvault help agents` prints
+instructions to paste into an agent's `AGENTS.md` or `CLAUDE.md`. Turn it off with the
+`sshvault sudo` setting. It keeps honest agents away from the password. It is not a sandbox:
+anything running as your user can still read the keyring and open the vault.
+
 ## Termix
 
 ```sh
@@ -44,7 +58,7 @@ sshvault termix setup --url https://termix.example.com --user me   # add --api-k
 sshvault sync --dry-run
 ```
 
-After that the daemon syncs on its own. The newer side wins, and nothing is deleted unless you pass `--prune`.
+After that the daemon syncs on its own. The newer side wins. Deletions only sync with Sync deletions on (Termix form in the TUI) or `--prune`.
 For unattended sync, use an account without 2FA or a full-scope API key. A read-only key can only pull.
 
 ## Good to know

@@ -57,6 +57,8 @@ type Daemon struct {
 	lastSync     time.Time
 	lastSyncErr  string
 
+	SSHBinary string // ssh used by `sshvault sudo` (tests set a fake); default "ssh"
+
 	Version    string // reported in status
 	updateNote string // last auto-update result, reported in status
 }
@@ -512,6 +514,9 @@ type ctlReq struct {
 	Cmd        string `json:"cmd"`
 	Passphrase string `json:"passphrase,omitempty"`
 	Path       string `json:"path,omitempty"`
+
+	Host string   `json:"host,omitempty"` // sudo
+	Args []string `json:"args,omitempty"` // sudo
 }
 type CtlResp struct {
 	OK     bool   `json:"ok"`
@@ -524,6 +529,8 @@ type CtlResp struct {
 	SyncErr  string `json:"syncError,omitempty"`
 	Version  string `json:"version,omitempty"`
 	Update   string `json:"update,omitempty"`
+
+	Exit int `json:"exit,omitempty"` // sudo: the remote exit code
 }
 
 func (d *Daemon) serveCtl(l net.Listener) {
@@ -535,12 +542,20 @@ func (d *Daemon) serveCtl(l net.Listener) {
 		go func() {
 			defer c.Close()
 			c.SetDeadline(time.Now().Add(30 * time.Second))
-			var req ctlReq
-			if json.NewDecoder(c).Decode(&req) != nil {
+			req, files, rest, err := readCtlReq(c)
+			if err != nil {
 				return
 			}
+			defer closeFiles(files)
 			resp := CtlResp{OK: true}
 			switch req.Cmd {
+			case "sudo":
+				c.SetDeadline(time.Time{}) // runs as long as the command does
+				code, err := d.sudo(c, req, files, rest)
+				if err != nil {
+					resp.OK, resp.Error = false, err.Error()
+				}
+				resp.Exit = code
 			case "unlock":
 				if err := d.Unlock(req.Passphrase); err != nil {
 					resp.OK, resp.Error = false, err.Error()
