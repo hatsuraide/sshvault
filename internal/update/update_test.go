@@ -18,7 +18,7 @@ import (
 func fakeGitHub(t *testing.T, tag, reports, sum string, withAsset bool) {
 	t.Helper()
 	bin := []byte("#!/bin/sh\necho 'sshvault " + reports + "'\n")
-	h := sha256.Sum256(bin)
+	digest := sha256.Sum256(bin)
 	var srv *httptest.Server
 	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -34,7 +34,7 @@ func fakeGitHub(t *testing.T, tag, reports, sum string, withAsset bool) {
 		case "/bin":
 			w.Write(bin)
 		case "/sum":
-			s := hex.EncodeToString(h[:])
+			s := hex.EncodeToString(digest[:])
 			if sum == "bad" {
 				s = strings.Repeat("0", 64)
 			}
@@ -50,15 +50,15 @@ func fakeGitHub(t *testing.T, tag, reports, sum string, withAsset bool) {
 }
 
 func TestNewer(t *testing.T) {
-	for _, c := range []struct {
+	for _, tc := range []struct {
 		a, b string
 		want bool
 	}{
 		{"0.1.6", "0.1.5", true}, {"v0.2.0", "0.1.9", true}, {"1.0.0", "0.9.9", true}, {"0.1.10", "0.1.9", true},
 		{"0.1.5", "0.1.5", false}, {"0.1.4", "0.1.5", false}, {"0.1.6", "0.1.0-dev", false}, {"junk", "0.1.0", false},
 	} {
-		if got := Newer(c.a, c.b); got != c.want {
-			t.Errorf("Newer(%s, %s) = %v", c.a, c.b, got)
+		if got := Newer(tc.a, tc.b); got != tc.want {
+			t.Errorf("Newer(%s, %s) = %v", tc.a, tc.b, got)
 		}
 	}
 }
@@ -120,18 +120,18 @@ func TestApply(t *testing.T) {
 func TestWebFallback(t *testing.T) {
 	ctx := context.Background()
 	bin := []byte("#!/bin/sh\necho 'sshvault 0.3.0'\n")
-	h := sha256.Sum256(bin)
+	digest := sha256.Sum256(bin)
 	built := false
 	var web *httptest.Server
 	web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dl := "/releases/download/v0.3.0/" + AssetName()
+		downloadPath := "/releases/download/v0.3.0/" + AssetName()
 		switch {
 		case r.URL.Path == "/releases/latest":
 			http.Redirect(w, r, web.URL+"/releases/tag/v0.3.0", http.StatusFound)
-		case built && r.URL.Path == dl:
+		case built && r.URL.Path == downloadPath:
 			w.Write(bin)
-		case built && r.URL.Path == dl+".sha256":
-			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(h[:]), AssetName())
+		case built && r.URL.Path == downloadPath+".sha256":
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(digest[:]), AssetName())
 		default:
 			http.NotFound(w, r)
 		}

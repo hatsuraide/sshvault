@@ -40,10 +40,10 @@ func TestGenerateKeyPassphraseAndComment(t *testing.T) {
 		return
 	}
 	// ssh-keygen reads the key and sees the default comment user@host
-	p := filepath.Join(t.TempDir(), "k")
+	path := filepath.Join(t.TempDir(), "k")
 	plain, _ := GenerateKey("ed25519", "", "")
-	os.WriteFile(p, plain, 0o600)
-	out, err := exec.Command("ssh-keygen", "-l", "-f", p).CombinedOutput()
+	os.WriteFile(path, plain, 0o600)
+	out, err := exec.Command("ssh-keygen", "-l", "-f", path).CombinedOutput()
 	if err != nil || !strings.Contains(string(out), DefaultComment()) {
 		t.Fatalf("ssh-keygen: %v %s", err, out)
 	}
@@ -66,7 +66,7 @@ func TestNormalizeKeyType(t *testing.T) {
 func TestParseRawKeyIgnoresStalePassphrase(t *testing.T) {
 	plain, _ := GenerateKey("ed25519", "", "")
 	enc, _ := GenerateKey("ed25519", "", "right")
-	for _, c := range []struct {
+	for _, tc := range []struct {
 		name  string
 		raw   []byte
 		pass  string
@@ -78,8 +78,8 @@ func TestParseRawKeyIgnoresStalePassphrase(t *testing.T) {
 		{"encrypted key, wrong passphrase", enc, "wrong", false},
 		{"encrypted key, no passphrase", enc, "", false},
 	} {
-		if _, err := ParseRawKey(c.raw, c.pass); (err == nil) != c.valid {
-			t.Errorf("%s: err %v", c.name, err)
+		if _, err := ParseRawKey(tc.raw, tc.pass); (err == nil) != tc.valid {
+			t.Errorf("%s: err %v", tc.name, err)
 		}
 	}
 	// PublicFromPrivate stays strict: the TUI uses it to reject a wrong passphrase

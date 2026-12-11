@@ -25,9 +25,9 @@ func fakeClipboard(t *testing.T) *[]string {
 func TestCopyFromCredentialAndHost(t *testing.T) {
 	clip := fakeClipboard(t)
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey,
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey,
 		PrivateKey: "PRIV", PublicKey: "ssh-ed25519 AAAA", Passphrase: "PP"})
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "x", SudoPassword: "SUDO"})
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "x", SudoPassword: "SUDO"})
 	m.tab = tabCreds
 	m = send(m, typ("c"))
 	if !m.copyMenu || !strings.Contains(m.footer(), "k private key") || strings.Contains(m.footer(), "password") {
@@ -94,19 +94,19 @@ func TestLDoesNotSwitchTab(t *testing.T) {
 // The footer only offers copy, reveal and export when the entry has something for them.
 func TestFooterOnlyOffersWhatApplies(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "x"})
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "pw", CredType: vault.CredPassword, Password: "x"})
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "x"})
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "pw", CredType: vault.CredPassword, Password: "x"})
 	m.tab = tabHosts
-	if f := m.footer(); strings.Contains(f, "c copy") || strings.Contains(f, "reveal") {
-		t.Fatalf("host without sudo password: %q", f)
+	if footer := m.footer(); strings.Contains(footer, "c copy") || strings.Contains(footer, "reveal") {
+		t.Fatalf("host without sudo password: %q", footer)
 	}
-	m.st.Doc.Get("h").SudoPassword = "s"
-	if f := m.footer(); !strings.Contains(f, "c copy") {
-		t.Fatalf("host with sudo password: %q", f)
+	m.store.Doc.Get("h").SudoPassword = "s"
+	if footer := m.footer(); !strings.Contains(footer, "c copy") {
+		t.Fatalf("host with sudo password: %q", footer)
 	}
 	m.tab = tabCreds
-	if f := m.footer(); !strings.Contains(f, "c copy") || strings.Contains(f, "export") {
-		t.Fatalf("password credential: %q", f)
+	if footer := m.footer(); !strings.Contains(footer, "c copy") || strings.Contains(footer, "export") {
+		t.Fatalf("password credential: %q", footer)
 	}
 	fakeClipboard(t)
 	m = send(m, typ("c"))

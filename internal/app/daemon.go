@@ -11,10 +11,10 @@ import (
 )
 
 // RestartDaemon restarts the systemd service so it picks up changed
-// settings, waits until it answers and unlocks it with pass if it came back
-// locked (so a restart never leaves the agent locked). restarted is false when
-// the service is not running under systemd; then nothing is done.
-func RestartDaemon(cfg settings.Settings, pass string) (restarted bool, err error) {
+// settings, waits until it answers and unlocks it with passphrase if it came
+// back locked (so a restart never leaves the agent locked). restarted is false
+// when the service is not running under systemd; then nothing is done.
+func RestartDaemon(cfg settings.Settings, passphrase string) (restarted bool, err error) {
 	if exec.Command("systemctl", "--user", "is-active", "--quiet", "sshvault").Run() != nil {
 		return false, nil
 	}
@@ -23,10 +23,10 @@ func RestartDaemon(cfg settings.Settings, pass string) (restarted bool, err erro
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	for {
-		r, err := agent.Ctl(cfg.Agent.Socket, "status", "")
+		status, err := agent.Ctl(cfg.Agent.Socket, "status", "")
 		if err == nil {
-			if r.Locked && pass != "" {
-				if _, err := agent.Ctl(cfg.Agent.Socket, "unlock", pass); err != nil {
+			if status.Locked && passphrase != "" {
+				if _, err := agent.Ctl(cfg.Agent.Socket, "unlock", passphrase); err != nil {
 					return true, fmt.Errorf("the daemon restarted but did not unlock: %w", err)
 				}
 			}

@@ -18,12 +18,12 @@ import (
 
 func TestPickerFiltersAndSelects(t *testing.T) {
 	m, _ := unlocked(t)
-	for _, n := range []string{"alpha", "beta", "gamma"} {
-		m.st.Doc.Put(&vault.Entry{ID: n, Kind: vault.KindCredential, Name: n, CredType: vault.CredPassword, Password: "x"})
+	for _, name := range []string{"alpha", "beta", "gamma"} {
+		m.store.Doc.Put(&vault.Entry{ID: name, Kind: vault.KindCredential, Name: name, CredType: vault.CredPassword, Password: "x"})
 	}
 	m.tab = tabHosts
 	m = send(m, typ("a"))
-	m.form.idx = 4 // Credential
+	m.form.focusIdx = 4 // Credential
 	m = send(m, key(tea.KeyRight))
 	if m.form.get("cred") != none {
 		t.Fatal("arrow keys must not change a choice any more")
@@ -33,8 +33,8 @@ func TestPickerFiltersAndSelects(t *testing.T) {
 		t.Fatal("enter must open the list")
 	}
 	m = send(m, typ("am"))
-	if v := m.form.view(m.w); !strings.Contains(v, "gamma") || strings.Contains(v, "beta") {
-		t.Fatalf("filter not applied:\n%s", v)
+	if view := m.form.view(m.width); !strings.Contains(view, "gamma") || strings.Contains(view, "beta") {
+		t.Fatalf("filter not applied:\n%s", view)
 	}
 	m = send(m, key(tea.KeyEnter))
 	if m.form.picking || m.form.get("cred") != "gamma" {
@@ -60,14 +60,14 @@ func TestEnterDoesNotSaveAndEscAsks(t *testing.T) {
 	for range 12 {
 		m = send(m, key(tea.KeyEnter))
 	}
-	if m.form == nil || m.st.Doc.FindKind(vault.KindHost, "web") != nil {
+	if m.form == nil || m.store.Doc.FindKind(vault.KindHost, "web") != nil {
 		t.Fatal("enter must never save an edit form")
 	}
 	if m.form.picking {
 		m = send(m, key(tea.KeyEsc)) // enter on a choice opened its list
 	}
 	m = send(m, key(tea.KeyEsc))
-	if m.form == nil || !m.form.asking || !strings.Contains(m.form.view(m.w), "Discard") {
+	if m.form == nil || !m.form.asking || !strings.Contains(m.form.view(m.width), "Discard") {
 		t.Fatal("esc with changes must ask first")
 	}
 	m = send(m, typ("n"))
@@ -75,7 +75,7 @@ func TestEnterDoesNotSaveAndEscAsks(t *testing.T) {
 		t.Fatal("any other key keeps editing")
 	}
 	m = send(m, key(tea.KeyEsc), typ("y"))
-	if m.form != nil || m.st.Doc.FindKind(vault.KindHost, "web") != nil {
+	if m.form != nil || m.store.Doc.FindKind(vault.KindHost, "web") != nil {
 		t.Fatal("y must discard")
 	}
 }
@@ -87,25 +87,25 @@ func TestPassphraseResetButton(t *testing.T) {
 	m, _ := unlocked(t)
 	dir := t.TempDir()
 	gen := func(name, pass string) []byte {
-		p := filepath.Join(dir, name)
-		if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", pass, "-f", p).CombinedOutput(); err != nil {
+		path := filepath.Join(dir, name)
+		if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", pass, "-f", path).CombinedOutput(); err != nil {
 			t.Fatalf("%v %s", err, out)
 		}
-		b, _ := os.ReadFile(p)
+		b, _ := os.ReadFile(path)
 		return b
 	}
 	plain, enc := gen("plain", ""), gen("enc", "pp")
-	if _, err := m.st.Doc.UpsertKey("plain", plain, "", false); err != nil {
+	if _, err := m.store.Doc.UpsertKey("plain", plain, "", false); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := m.st.Doc.UpsertKey("enc", enc, "pp", false); err != nil {
+	if _, err := m.store.Doc.UpsertKey("enc", enc, "pp", false); err != nil {
 		t.Fatal(err)
 	}
-	m.st.Doc.FindKind(vault.KindCredential, "plain").Passphrase = "stale"
+	m.store.Doc.FindKind(vault.KindCredential, "plain").Passphrase = "stale"
 	m.tab = tabCreds
 	edit := func(name string) model {
-		for i, e := range m.items() {
-			if e.Name == name {
+		for i, cred := range m.items() {
+			if cred.Name == name {
 				m.cursor[1] = i
 			}
 		}
@@ -114,21 +114,21 @@ func TestPassphraseResetButton(t *testing.T) {
 		return m
 	}
 	m = edit("plain")
-	if !strings.Contains(m.form.view(m.w), "ctrl+r remove") {
-		t.Fatalf("no reset button:\n%s", m.form.view(m.w))
+	if !strings.Contains(m.form.view(m.width), "ctrl+r remove") {
+		t.Fatalf("no reset button:\n%s", m.form.view(m.width))
 	}
 	m = send(m, key(tea.KeyCtrlR))
-	if !strings.Contains(m.form.view(m.w), "removed on save") {
+	if !strings.Contains(m.form.view(m.width), "removed on save") {
 		t.Fatal("removal not shown")
 	}
 	m = send(m, key(tea.KeyCtrlS))
-	if m.err != "" || m.st.Doc.FindKind(vault.KindCredential, "plain").Passphrase != "" {
+	if m.err != "" || m.store.Doc.FindKind(vault.KindCredential, "plain").Passphrase != "" {
 		t.Fatalf("passphrase not removed: %q", m.err)
 	}
 	// an encrypted key keeps its passphrase: removing it would make it unusable
 	m = edit("enc")
 	m = send(m, key(tea.KeyCtrlR), key(tea.KeyCtrlS))
-	if m.err == "" || m.st.Doc.FindKind(vault.KindCredential, "enc").Passphrase != "pp" {
+	if m.err == "" || m.store.Doc.FindKind(vault.KindCredential, "enc").Passphrase != "pp" {
 		t.Fatal("removing the passphrase of an encrypted key must be refused")
 	}
 	// a wrong passphrase is refused, typing the right one is accepted
@@ -141,27 +141,27 @@ func TestPassphraseResetButton(t *testing.T) {
 	// no button on a credential without stored passphrase
 	m.form, m.err = nil, ""
 	m = edit("plain")
-	if strings.Contains(m.form.view(m.w), "ctrl+r") {
+	if strings.Contains(m.form.view(m.width), "ctrl+r") {
 		t.Fatal("button shown without a stored passphrase")
 	}
 }
 
 func TestHintsWrapToWidth(t *testing.T) {
 	m, _ := unlocked(t)
-	m.w = 80
+	m.width = 80
 	m.tab = tabCreds
 	m = send(m, typ("a"))
-	m.form.idx = 4 // Private key
+	m.form.focusIdx = 4 // Private key
 	m.form.step(0)
-	for _, ln := range strings.Split(m.View(), "\n") {
-		if w := len([]rune(stripANSI(ln))); w > 80 {
-			t.Fatalf("line wider than the terminal (%d): %q", w, stripANSI(ln))
+	for _, line := range strings.Split(m.View(), "\n") {
+		if width := len([]rune(stripANSI(line))); width > 80 {
+			t.Fatalf("line wider than the terminal (%d): %q", width, stripANSI(line))
 		}
 	}
 }
 
 func stripANSI(s string) string {
-	var b strings.Builder
+	var out strings.Builder
 	esc := false
 	for _, r := range s {
 		switch {
@@ -170,16 +170,16 @@ func stripANSI(s string) string {
 		case esc && (r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z'):
 			esc = false
 		case !esc:
-			b.WriteRune(r)
+			out.WriteRune(r)
 		}
 	}
-	return b.String()
+	return out.String()
 }
 
 func TestMoveVaultFromSettings(t *testing.T) {
 	m, cfg := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.1"})
-	if err := m.st.Save(); err != nil {
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.1"})
+	if err := m.store.Save(); err != nil {
 		t.Fatal(err)
 	}
 	if err := cfg.Save(); err != nil {
@@ -198,14 +198,14 @@ func TestMoveVaultFromSettings(t *testing.T) {
 		t.Fatalf("move failed: %q", m.err)
 	}
 	want := filepath.Join(dest, "vault.svlt")
-	if m.cfg.VaultPath != want || m.st.Path != want {
-		t.Fatalf("paths not switched: %s %s", m.cfg.VaultPath, m.st.Path)
+	if m.cfg.VaultPath != want || m.store.Path != want {
+		t.Fatalf("paths not switched: %s %s", m.cfg.VaultPath, m.store.Path)
 	}
 	if _, err := os.Stat(cfg.VaultPath); !os.IsNotExist(err) {
 		t.Fatal("old file still there")
 	}
-	st, err := vault.Open(want, "pw")
-	if err != nil || st.Doc.FindKind(vault.KindHost, "web") == nil {
+	store, err := vault.Open(want, "pw")
+	if err != nil || store.Doc.FindKind(vault.KindHost, "web") == nil {
 		t.Fatalf("moved vault: %v", err)
 	}
 	disk, _ := settings.LoadFile()
@@ -216,7 +216,7 @@ func TestMoveVaultFromSettings(t *testing.T) {
 	m.tab = tabHosts
 	m = send(m, typ("a"))
 	m = fill(m, "db", "10.0.0.2")
-	if st, _ := vault.Open(want, "pw"); st.Doc.FindKind(vault.KindHost, "db") == nil {
+	if store, _ := vault.Open(want, "pw"); store.Doc.FindKind(vault.KindHost, "db") == nil {
 		t.Fatal("edit after the move did not land in the new file")
 	}
 }
@@ -282,15 +282,15 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 	m, _ := unlocked(t)
 	m.tab = tabCreds
 	m = send(m, typ("a"), typ("gen"))
-	m.form.idx = 4 // Private key
+	m.form.focusIdx = 4 // Private key
 	m.form.step(0)
-	if v := m.form.view(m.w); !strings.Contains(v, "ctrl+g generate") || strings.Contains(v, "Comment") {
-		t.Fatalf("generate button / hidden fields:\n%s", v)
+	if view := m.form.view(m.width); !strings.Contains(view, "ctrl+g generate") || strings.Contains(view, "Comment") {
+		t.Fatalf("generate button / hidden fields:\n%s", view)
 	}
 	m = send(m, key(tea.KeyCtrlG))
-	v := m.form.view(m.w)
-	if !strings.Contains(v, "generated on save") || !strings.Contains(v, "Key type") || !strings.Contains(v, "Comment") {
-		t.Fatalf("generate mode:\n%s", v)
+	view := m.form.view(m.width)
+	if !strings.Contains(view, "generated on save") || !strings.Contains(view, "Key type") || !strings.Contains(view, "Comment") {
+		t.Fatalf("generate mode:\n%s", view)
 	}
 	// pick ecdsa 256 from the list, set a comment and a passphrase
 	m = send(m, key(tea.KeyTab), key(tea.KeyEnter), typ("ecdsa 256"), key(tea.KeyEnter))
@@ -298,23 +298,23 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 	if m.err != "" || m.form != nil {
 		t.Fatalf("save: %q", m.err)
 	}
-	e := m.st.Doc.FindKind(vault.KindCredential, "gen")
-	if e == nil || !strings.HasPrefix(e.PublicKey, "ecdsa-sha2-nistp256 ") || !strings.HasSuffix(e.PublicKey, " ci@runner") || e.Passphrase != "pp" {
-		t.Fatalf("generated credential: %+v", e)
+	cred := m.store.Doc.FindKind(vault.KindCredential, "gen")
+	if cred == nil || !strings.HasPrefix(cred.PublicKey, "ecdsa-sha2-nistp256 ") || !strings.HasSuffix(cred.PublicKey, " ci@runner") || cred.Passphrase != "pp" {
+		t.Fatalf("generated credential: %+v", cred)
 	}
-	if _, err := vault.PublicFromPrivate([]byte(e.PrivateKey), "pp"); err != nil {
+	if _, err := vault.PublicFromPrivate([]byte(cred.PrivateKey), "pp"); err != nil {
 		t.Fatal("the private key must be encrypted with the passphrase field")
 	}
 
 	// editing: generate on top replaces the key; empty comment = user@host
-	oldPub := e.PublicKey
+	oldPub := cred.PublicKey
 	m = send(m, typ("e"))
 	focusField(m, "keyfile")
 	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlS))
-	e = m.st.Doc.FindKind(vault.KindCredential, "gen")
-	if m.err != "" || e.PublicKey == oldPub || !strings.HasPrefix(e.PublicKey, "ssh-ed25519 ") ||
-		!strings.HasSuffix(e.PublicKey, " "+vault.DefaultComment()) || e.Passphrase != "" {
-		t.Fatalf("regenerated: err %q, %+v", m.err, e)
+	cred = m.store.Doc.FindKind(vault.KindCredential, "gen")
+	if m.err != "" || cred.PublicKey == oldPub || !strings.HasPrefix(cred.PublicKey, "ssh-ed25519 ") ||
+		!strings.HasSuffix(cred.PublicKey, " "+vault.DefaultComment()) || cred.Passphrase != "" {
+		t.Fatalf("regenerated: err %q, %+v", m.err, cred)
 	}
 
 	// ctrl+g again undoes, and pasting a key ends generate mode
@@ -334,7 +334,7 @@ func TestGenerateKeyInCredentialForm(t *testing.T) {
 func focusField(m model, k string) {
 	for i, fl := range m.form.fields {
 		if fl.key == k {
-			m.form.idx = i
+			m.form.focusIdx = i
 			m.form.focus()
 			return
 		}
@@ -347,24 +347,24 @@ func focusField(m model, k string) {
 func TestCredentialTypeChange(t *testing.T) {
 	m, _ := unlocked(t)
 	raw, _ := vault.GenerateKey("ed25519", "x@y", "")
-	c, err := m.st.Doc.UpsertKey("deploy", raw, "", false)
+	c, err := m.store.Doc.UpsertKey("deploy", raw, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.Username, c.Folder, c.TermixID = "root", "prod", 42
-	m.st.Doc.Put(c)
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.1", CredentialID: c.ID})
+	m.store.Doc.Put(c)
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.1", CredentialID: c.ID})
 	m.tab = tabCreds
 	m = send(m, typ("e"))
 	focusField(m, "keyfile")
-	if !strings.Contains(m.form.view(m.w), "Empty = keep") {
+	if !strings.Contains(m.form.view(m.width), "Empty = keep") {
 		t.Fatal("same type: stored values are kept")
 	}
 	// key -> password
 	focusField(m, "type")
 	m = send(m, key(tea.KeyEnter), typ("password"), key(tea.KeyEnter))
 	focusField(m, "password")
-	if strings.Contains(m.form.view(m.w), "Empty = keep") {
+	if strings.Contains(m.form.view(m.width), "Empty = keep") {
 		t.Fatal("after a type change nothing can be kept")
 	}
 	m = send(m, key(tea.KeyCtrlS))
@@ -372,10 +372,10 @@ func TestCredentialTypeChange(t *testing.T) {
 		t.Fatalf("switch without a password: %q", m.err)
 	}
 	m = send(m, typ("s3cret"), key(tea.KeyCtrlS))
-	e := m.st.Doc.Get(c.ID)
-	if m.err != "" || e.CredType != vault.CredPassword || e.Password != "s3cret" || e.PrivateKey != "" || e.PublicKey != "" ||
-		e.TermixID != 42 || e.Username != "root" || e.Folder != "prod" || m.st.Doc.Get("h").CredentialID != c.ID {
-		t.Fatalf("key -> password: err %q, %+v", m.err, e)
+	cred := m.store.Doc.Get(c.ID)
+	if m.err != "" || cred.CredType != vault.CredPassword || cred.Password != "s3cret" || cred.PrivateKey != "" || cred.PublicKey != "" ||
+		cred.TermixID != 42 || cred.Username != "root" || cred.Folder != "prod" || m.store.Doc.Get("h").CredentialID != c.ID {
+		t.Fatalf("key -> password: err %q, %+v", m.err, cred)
 	}
 	// password -> key, generated
 	m = send(m, typ("e"))
@@ -386,12 +386,12 @@ func TestCredentialTypeChange(t *testing.T) {
 	}
 	focusField(m, "keyfile")
 	m = send(m, key(tea.KeyCtrlG), key(tea.KeyCtrlS))
-	e = m.st.Doc.Get(c.ID)
-	if m.err != "" || e.CredType != vault.CredKey || e.PrivateKey == "" || e.Password != "" || e.TermixID != 42 || e.ID != c.ID {
-		t.Fatalf("password -> key: err %q, %+v", m.err, e)
+	cred = m.store.Doc.Get(c.ID)
+	if m.err != "" || cred.CredType != vault.CredKey || cred.PrivateKey == "" || cred.Password != "" || cred.TermixID != 42 || cred.ID != c.ID {
+		t.Fatalf("password -> key: err %q, %+v", m.err, cred)
 	}
-	if n := len(m.st.Doc.Live(vault.KindCredential)); n != 1 {
-		t.Fatalf("type change must not create a second credential (%d)", n)
+	if name := len(m.store.Doc.Live(vault.KindCredential)); name != 1 {
+		t.Fatalf("type change must not create a second credential (%d)", name)
 	}
 }
 
@@ -399,18 +399,18 @@ func TestCredentialTypeChange(t *testing.T) {
 // is wider than the terminal.
 func TestLongErrorsWrap(t *testing.T) {
 	m, _ := unlocked(t)
-	m.w = 90
+	m.width = 90
 	long := `update remote credential "AETI" (changed in the vault): termix: HTTP 403: This API key may not use this route (read-only API key: use a full-scope key, or set the sync direction to pull)`
 	m.status = &agent.CtlResp{Keys: 1, SyncErr: long}
 	m.err = long
 	check := func(view string) {
 		t.Helper()
 		var joined []string
-		for _, ln := range strings.Split(stripANSI(view), "\n") {
-			if w := len([]rune(ln)); w > m.w {
-				t.Fatalf("line wider than %d (%d): %q", m.w, w, ln)
+		for _, line := range strings.Split(stripANSI(view), "\n") {
+			if width := len([]rune(line)); width > m.width {
+				t.Fatalf("line wider than %d (%d): %q", m.width, width, line)
 			}
-			joined = append(joined, strings.Trim(ln, " │"))
+			joined = append(joined, strings.Trim(line, " │"))
 		}
 		flat := strings.Join(strings.Fields(strings.Join(joined, " ")), " ")
 		if strings.Count(flat, "set the sync direction to pull") < 1 {

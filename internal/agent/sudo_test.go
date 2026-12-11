@@ -100,23 +100,23 @@ func TestSudoRemoteCommandPasswordCases(t *testing.T) {
 // output before it is kept.
 func TestReadyWriter(t *testing.T) {
 	var b bytes.Buffer
-	r := newReadyWriter(&b, "RDY-1")
+	reader := newReadyWriter(&b, "RDY-1")
 	for _, part := range []string{"motd\nRD", "Y-", "1\nout", "put\n"} {
-		r.Write([]byte(part))
+		reader.Write([]byte(part))
 	}
 	select {
-	case <-r.ready:
+	case <-reader.ready:
 	default:
 		t.Fatal("ready not signalled")
 	}
-	r.Close()
+	reader.Close()
 	if b.String() != "motd\noutput\n" {
 		t.Fatalf("got %q", b.String())
 	}
 	b.Reset()
-	r = newReadyWriter(&b, "RDY-1")
-	r.Write([]byte("ssh: connect failed\n"))
-	r.Close()
+	reader = newReadyWriter(&b, "RDY-1")
+	reader.Write([]byte("ssh: connect failed\n"))
+	reader.Close()
 	if b.String() != "ssh: connect failed\n" {
 		t.Fatalf("held output lost: %q", b.String())
 	}
@@ -134,8 +134,8 @@ func TestFindSudoHost(t *testing.T) {
 		"my web": "b", "my-web": "b", "10.0.0.5": "b", "shared.lan": "", "nope": "",
 	} {
 		got := ""
-		if h := findSudoHost(d, ref, aliases); h != nil {
-			got = h.ID
+		if host := findSudoHost(d, ref, aliases); host != nil {
+			got = host.ID
 		}
 		if got != want {
 			t.Errorf("%q: got %q, want %q", ref, got, want)
@@ -157,16 +157,16 @@ for a; do last=$a; done
 exec sh -c "$last"
 `), 0o755)
 
-	p := filepath.Join(dir, "v.svlt")
-	st, err := vault.Create(p, "pw")
+	path := filepath.Join(dir, "v.svlt")
+	store, err := vault.Create(path, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
-	st.Doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Port: 2222, User: "admin", SudoPassword: sudoPW})
-	if err := st.Save(); err != nil {
+	store.Doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Port: 2222, User: "admin", SudoPassword: sudoPW})
+	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
-	cfg := cfgFor(dir, p, "own", "")
+	cfg := cfgFor(dir, path, "own", "")
 	cfg.SudoCommand = true
 	cfg.SSHConfigPath = filepath.Join(dir, "sshvault.conf")
 	os.WriteFile(cfg.SSHConfigPath, []byte("# generated\n"), 0o600)

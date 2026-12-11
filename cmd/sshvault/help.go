@@ -174,12 +174,12 @@ func printOverview(w io.Writer) {
 	fmt.Fprintln(w, "SSH keys, passwords and hosts in one encrypted file.")
 	fmt.Fprintln(w)
 	fmt.Fprintln(w, "Run "+hCmd.Render("sshvault")+" without a command to open the TUI.")
-	for _, g := range groups {
+	for _, group := range groups {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, hBold.Render(g))
-		for _, c := range commands {
-			if c.group == g {
-				fmt.Fprintf(w, "  %s %s\n", hCmd.Render(pad(c.name, 15)), c.summary)
+		fmt.Fprintln(w, hBold.Render(group))
+		for _, command := range commands {
+			if command.group == group {
+				fmt.Fprintf(w, "  %s %s\n", hCmd.Render(pad(command.name, 15)), command.summary)
 			}
 		}
 	}
@@ -190,32 +190,32 @@ func printOverview(w io.Writer) {
 }
 
 // printCommand is `sshvault help <cmd>`.
-func printCommand(w io.Writer, c *cmdHelp) {
-	fmt.Fprintln(w, hBold.Render(c.name)+"  "+c.summary)
+func printCommand(w io.Writer, command *cmdHelp) {
+	fmt.Fprintln(w, hBold.Render(command.name)+"  "+command.summary)
 	fmt.Fprintln(w)
-	for _, u := range c.usage {
-		fmt.Fprintln(w, "  "+hCmd.Render("sshvault "+u))
+	for _, usage := range command.usage {
+		fmt.Fprintln(w, "  "+hCmd.Render("sshvault "+usage))
 	}
-	if c.about != "" {
+	if command.about != "" {
 		fmt.Fprintln(w)
-		fmt.Fprintln(w, wrap(c.about, 76))
+		fmt.Fprintln(w, wrap(command.about, 76))
 	}
-	if len(c.opts) > 0 {
+	if len(command.opts) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, hBold.Render("Options"))
 		wide := 0
-		for _, o := range c.opts {
-			wide = max(wide, len(o[0]))
+		for _, opt := range command.opts {
+			wide = max(wide, len(opt[0]))
 		}
-		for _, o := range c.opts {
-			fmt.Fprintf(w, "  %s  %s\n", pad(o[0], wide), o[1])
+		for _, opt := range command.opts {
+			fmt.Fprintf(w, "  %s  %s\n", pad(opt[0], wide), opt[1])
 		}
 	}
-	if len(c.example) > 0 {
+	if len(command.example) > 0 {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, hBold.Render("Example"))
-		for _, e := range c.example {
-			fmt.Fprintln(w, "  "+e)
+		for _, example := range command.example {
+			fmt.Fprintln(w, "  "+example)
 		}
 	}
 }
@@ -230,11 +230,11 @@ func runHelp(w io.Writer, args []string) error {
 		fmt.Fprint(w, agentNotes)
 		return nil
 	}
-	c := findHelp(args[0])
-	if c == nil {
+	command := findHelp(args[0])
+	if command == nil {
 		return fmt.Errorf("no command %q (see: sshvault help)", args[0])
 	}
-	printCommand(w, c)
+	printCommand(w, command)
 	return nil
 }
 
@@ -252,11 +252,11 @@ const agentNotes = `## SSH hosts and sudo (sshvault)
 
 // usageErr is the error for wrong arguments: the usage plus where to read more.
 func usageErr(name string) error {
-	c := findHelp(name)
-	if c == nil {
+	command := findHelp(name)
+	if command == nil {
 		return fmt.Errorf("wrong arguments (see: sshvault help)")
 	}
-	return fmt.Errorf("usage: sshvault %s\n(more: sshvault help %s)", strings.Join(c.usage, "\n       sshvault "), name)
+	return fmt.Errorf("usage: sshvault %s\n(more: sshvault help %s)", strings.Join(command.usage, "\n       sshvault "), name)
 }
 
 func pad(s string, n int) string {
@@ -270,15 +270,15 @@ func pad(s string, n int) string {
 func wrap(text string, n int) string {
 	var out, line []string
 	width := 0
-	for _, w := range strings.Fields(text) {
-		if width > 0 && width+1+len(w) > n {
+	for _, word := range strings.Fields(text) {
+		if width > 0 && width+1+len(word) > n {
 			out = append(out, strings.Join(line, " "))
 			line, width = nil, 0
 		}
 		if width > 0 {
 			width++
 		}
-		line, width = append(line, w), width+len(w)
+		line, width = append(line, word), width+len(word)
 	}
 	if len(line) > 0 {
 		out = append(out, strings.Join(line, " "))

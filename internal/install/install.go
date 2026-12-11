@@ -25,7 +25,7 @@ RestartSec=2
 WantedBy=default.target
 `
 
-func home() string { h, _ := os.UserHomeDir(); return h }
+func home() string { dir, _ := os.UserHomeDir(); return dir }
 
 func BinPath() string  { return filepath.Join(home(), ".local", "bin", "sshvault") }
 func unitPath() string { return filepath.Join(home(), ".config", "systemd", "user", unitName) }
@@ -34,9 +34,9 @@ func envPath() string {
 }
 
 func systemctl(args ...string) error {
-	c := exec.Command("systemctl", append([]string{"--user"}, args...)...)
-	c.Stdout, c.Stderr = os.Stdout, os.Stderr
-	return c.Run()
+	cmd := exec.Command("systemctl", append([]string{"--user"}, args...)...)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	return cmd.Run()
 }
 
 func copySelf(dst string) error {
@@ -91,7 +91,7 @@ func Install(socket string, replaceAgent bool) error {
 		return err
 	}
 	env := fmt.Sprintf("SSH_AUTH_SOCK=%s\n", socket)
-	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" && filepath.Dir(socket) == rt {
+	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" && filepath.Dir(socket) == runtimeDir {
 		env = "SSH_AUTH_SOCK=${XDG_RUNTIME_DIR}/" + filepath.Base(socket) + "\n"
 	}
 	if err := os.WriteFile(envPath(), []byte(env), 0o644); err != nil {
@@ -117,9 +117,9 @@ func Install(socket string, replaceAgent bool) error {
 // Uninstall stops and removes the unit, env file and binary (not the vault).
 func Uninstall(restoreAgent bool) error {
 	_ = systemctl("disable", "--now", unitName)
-	for _, p := range []string{unitPath(), envPath(), BinPath()} {
-		if err := os.Remove(p); err == nil {
-			fmt.Println("removed:", p)
+	for _, path := range []string{unitPath(), envPath(), BinPath()} {
+		if err := os.Remove(path); err == nil {
+			fmt.Println("removed:", path)
 		}
 	}
 	_ = systemctl("daemon-reload")

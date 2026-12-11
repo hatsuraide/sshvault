@@ -32,20 +32,20 @@ type UpdateResult struct {
 	Restarted bool   // the systemd service was restarted onto it
 }
 
-// InstallUpdate installs release r and restarts the daemon service when it
+// InstallUpdate installs release and restarts the daemon service when it
 // runs the replaced binary. Used by `sshvault update` and the TUI.
-func InstallUpdate(ctx context.Context, r update.Release, current string) (UpdateResult, error) {
+func InstallUpdate(ctx context.Context, release update.Release, current string) (UpdateResult, error) {
 	exe, err := UpdateTarget()
 	if err != nil {
 		return UpdateResult{}, err
 	}
-	if err := update.Apply(ctx, r, exe, current); err != nil {
+	if err := update.Apply(ctx, release, exe, current); err != nil {
 		return UpdateResult{}, err
 	}
 	res := UpdateResult{Exe: exe}
 	if exe == install.BinPath() && exec.Command("systemctl", "--user", "is-active", "--quiet", "sshvault").Run() == nil {
 		if err := exec.Command("systemctl", "--user", "restart", "sshvault").Run(); err != nil {
-			return res, fmt.Errorf("installed %s, but restarting the daemon failed: %w", r.Version, err)
+			return res, fmt.Errorf("installed %s, but restarting the daemon failed: %w", release.Version, err)
 		}
 		res.Restarted = true
 	}

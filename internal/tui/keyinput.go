@@ -8,46 +8,50 @@ import (
 // loadKeyInput accepts either a path to a private key file or the key itself
 // pasted into the field. The text input flattens line breaks into spaces, so a
 // pasted PEM block is rebuilt here into its canonical multi-line form.
-func loadKeyInput(in string) ([]byte, error) {
-	in = strings.TrimSpace(in)
-	if strings.Contains(in, "-----BEGIN") {
-		return []byte(normalizePEM(in)), nil
+func loadKeyInput(input string) ([]byte, error) {
+	input = strings.TrimSpace(input)
+	if strings.Contains(input, "-----BEGIN") {
+		return []byte(normalizePEM(input)), nil
 	}
-	return os.ReadFile(expand(in))
+	return os.ReadFile(expand(input))
 }
 
-func normalizePEM(s string) string {
-	s = strings.ReplaceAll(s, `\n`, "\n")
-	i := strings.Index(s, "-----BEGIN ")
-	if i < 0 {
-		return s
+// normalizePEM rebuilds a PEM block whose line breaks were lost: header line,
+// base64 body in 70-column lines, footer line. Text it cannot parse is
+// returned as it is (after turning literal \n into newlines).
+func normalizePEM(text string) string {
+	const beginMarker, endMarker, dashes = "-----BEGIN ", "-----END ", "-----"
+	text = strings.ReplaceAll(text, `\n`, "\n")
+	start := strings.Index(text, beginMarker)
+	if start < 0 {
+		return text
 	}
-	s = s[i:]
-	hEnd := strings.Index(s[11:], "-----")
-	if hEnd < 0 {
-		return s
+	text = text[start:]
+	headerEnd := strings.Index(text[len(beginMarker):], dashes)
+	if headerEnd < 0 {
+		return text
 	}
-	hEnd += 11 + 5
-	header := s[:hEnd]
-	rest := s[hEnd:]
-	fi := strings.Index(rest, "-----END ")
-	if fi < 0 {
-		return s
+	headerEnd += len(beginMarker) + len(dashes)
+	header := text[:headerEnd]
+	rest := text[headerEnd:]
+	footerStart := strings.Index(rest, endMarker)
+	if footerStart < 0 {
+		return text
 	}
-	body := strings.Join(strings.Fields(rest[:fi]), "")
-	footer := strings.TrimSpace(rest[fi:])
-	if j := strings.Index(footer[9:], "-----"); j >= 0 {
-		footer = footer[:9+j+5]
+	body := strings.Join(strings.Fields(rest[:footerStart]), "")
+	footer := strings.TrimSpace(rest[footerStart:])
+	if labelEnd := strings.Index(footer[len(endMarker):], dashes); labelEnd >= 0 {
+		footer = footer[:len(endMarker)+labelEnd+len(dashes)]
 	}
-	var b strings.Builder
-	b.WriteString(header + "\n")
+	var out strings.Builder
+	out.WriteString(header + "\n")
 	for len(body) > 70 {
-		b.WriteString(body[:70] + "\n")
+		out.WriteString(body[:70] + "\n")
 		body = body[70:]
 	}
 	if body != "" {
-		b.WriteString(body + "\n")
+		out.WriteString(body + "\n")
 	}
-	b.WriteString(footer + "\n")
-	return b.String()
+	out.WriteString(footer + "\n")
+	return out.String()
 }

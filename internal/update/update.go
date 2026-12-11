@@ -37,45 +37,45 @@ var client = &http.Client{Timeout: 2 * time.Minute}
 
 // parse turns "v1.2.3" / "1.2.3" into numbers; ok is false for anything else
 // (development builds like "0.1.0-dev" never update).
-func parse(v string) (n [3]int, ok bool) {
-	parts := strings.Split(strings.TrimPrefix(v, "v"), ".")
+func parse(version string) (numbers [3]int, ok bool) {
+	parts := strings.Split(strings.TrimPrefix(version, "v"), ".")
 	if len(parts) != 3 {
-		return n, false
+		return numbers, false
 	}
-	for i, p := range parts {
-		x, err := strconv.Atoi(p)
-		if err != nil || x < 0 {
-			return n, false
+	for i, part := range parts {
+		number, err := strconv.Atoi(part)
+		if err != nil || number < 0 {
+			return numbers, false
 		}
-		n[i] = x
+		numbers[i] = number
 	}
-	return n, true
+	return numbers, true
 }
 
-// Released reports whether v is a release version (not a development build).
-func Released(v string) bool { _, ok := parse(v); return ok }
+// Released reports whether version is a release version (not a development build).
+func Released(version string) bool { _, ok := parse(version); return ok }
 
 // Newer reports whether candidate is a higher release than current.
 func Newer(candidate, current string) bool {
-	a, ok1 := parse(candidate)
-	b, ok2 := parse(current)
-	if !ok1 || !ok2 {
+	candidateNumbers, candidateOK := parse(candidate)
+	currentNumbers, currentOK := parse(current)
+	if !candidateOK || !currentOK {
 		return false
 	}
-	for i := range a {
-		if a[i] != b[i] {
-			return a[i] > b[i]
+	for i := range candidateNumbers {
+		if candidateNumbers[i] != currentNumbers[i] {
+			return candidateNumbers[i] > currentNumbers[i]
 		}
 	}
 	return false
 }
 
-func get(ctx context.Context, url, ua string) (*http.Response, error) {
+func get(ctx context.Context, url, userAgent string) (*http.Response, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", url, nil)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", ua)
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -93,15 +93,15 @@ func AssetName() string { return "sshvault-" + runtime.GOOS + "-" + runtime.GOAR
 // Latest asks GitHub for the newest release: through the API, or when that
 // fails (rate limit), through the web pages.
 func Latest(ctx context.Context, current string) (Release, error) {
-	r, err := latestAPI(ctx, current)
+	release, err := latestAPI(ctx, current)
 	if err == nil {
-		return r, nil
+		return release, nil
 	}
-	r, werr := latestWeb(ctx, current)
-	if werr != nil {
-		return Release{}, fmt.Errorf("%v; fallback: %v", err, werr)
+	release, webErr := latestWeb(ctx, current)
+	if webErr != nil {
+		return Release{}, fmt.Errorf("%v; fallback: %v", err, webErr)
 	}
-	return r, nil
+	return release, nil
 }
 
 // noRedirect is client without following redirects (to read Location).
@@ -113,33 +113,33 @@ var noRedirect = &http.Client{
 // latestWeb reads the newest tag from the redirect of /releases/latest and
 // looks for the assets at their fixed download URLs.
 func latestWeb(ctx context.Context, current string) (Release, error) {
-	ua := "sshvault/" + current
+	userAgent := "sshvault/" + current
 	req, err := http.NewRequestWithContext(ctx, "GET", WebBase+"/releases/latest", nil)
 	if err != nil {
 		return Release{}, err
 	}
-	req.Header.Set("User-Agent", ua)
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := noRedirect.Do(req)
 	if err != nil {
 		return Release{}, err
 	}
 	resp.Body.Close()
-	loc := resp.Header.Get("Location")
-	i := strings.LastIndex(loc, "/tag/")
-	if resp.StatusCode/100 != 3 || i < 0 {
+	location := resp.Header.Get("Location")
+	tagStart := strings.LastIndex(location, "/tag/")
+	if resp.StatusCode/100 != 3 || tagStart < 0 {
 		return Release{}, fmt.Errorf("GET %s/releases/latest: %s, no release tag", WebBase, resp.Status)
 	}
-	tag := loc[i+len("/tag/"):]
+	tag := location[tagStart+len("/tag/"):]
 	if !Released(tag) {
 		return Release{}, fmt.Errorf("unexpected release tag %q", tag)
 	}
-	r := Release{Version: strings.TrimPrefix(tag, "v")}
+	release := Release{Version: strings.TrimPrefix(tag, "v")}
 	exists := func(url string) bool {
 		req, err := http.NewRequestWithContext(ctx, "HEAD", url, nil)
 		if err != nil {
 			return false
 		}
-		req.Header.Set("User-Agent", ua)
+		req.Header.Set("User-Agent", userAgent)
 		resp, err := client.Do(req)
 		if err != nil {
 			return false
@@ -149,12 +149,12 @@ func latestWeb(ctx context.Context, current string) (Release, error) {
 	}
 	base := WebBase + "/releases/download/" + tag + "/" + AssetName()
 	if exists(base) { // missing while the release is still being built
-		r.AssetURL = base
+		release.AssetURL = base
 		if exists(base + ".sha256") {
-			r.SumURL = base + ".sha256"
+			release.SumURL = base + ".sha256"
 		}
 	}
-	return r, nil
+	return release, nil
 }
 
 func latestAPI(ctx context.Context, current string) (Release, error) {
@@ -173,66 +173,66 @@ func latestAPI(ctx context.Context, current string) (Release, error) {
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil {
 		return Release{}, err
 	}
-	r := Release{Version: strings.TrimPrefix(body.Tag, "v")}
-	for _, a := range body.Assets {
-		switch a.Name {
+	release := Release{Version: strings.TrimPrefix(body.Tag, "v")}
+	for _, asset := range body.Assets {
+		switch asset.Name {
 		case AssetName():
-			r.AssetURL = a.URL
+			release.AssetURL = asset.URL
 		case AssetName() + ".sha256":
-			r.SumURL = a.URL
+			release.SumURL = asset.URL
 		}
 	}
-	return r, nil
+	return release, nil
 }
 
 // Apply downloads the release binary, verifies it (checksum when published,
 // and the new binary must report the expected version) and atomically
 // replaces exe with it.
-func Apply(ctx context.Context, r Release, exe, current string) error {
-	if r.AssetURL == "" {
-		return fmt.Errorf("release %s has no %s", r.Version, AssetName())
+func Apply(ctx context.Context, release Release, exe, current string) error {
+	if release.AssetURL == "" {
+		return fmt.Errorf("release %s has no %s", release.Version, AssetName())
 	}
-	ua := "sshvault/" + current
+	userAgent := "sshvault/" + current
 	tmp, err := os.CreateTemp(filepath.Dir(exe), ".sshvault-update-*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	resp, err := get(ctx, r.AssetURL, ua)
+	resp, err := get(ctx, release.AssetURL, userAgent)
 	if err != nil {
 		tmp.Close()
 		return err
 	}
-	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, 200<<20))
+	hash := sha256.New()
+	_, err = io.Copy(io.MultiWriter(tmp, hash), io.LimitReader(resp.Body, 200<<20))
 	resp.Body.Close()
 	if err == nil {
 		err = tmp.Chmod(0o755)
 	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
 		return err
 	}
-	if r.SumURL != "" {
-		sr, err := get(ctx, r.SumURL, ua)
+	if release.SumURL != "" {
+		sumResp, err := get(ctx, release.SumURL, userAgent)
 		if err != nil {
 			return err
 		}
-		b, _ := io.ReadAll(io.LimitReader(sr.Body, 4096))
-		sr.Body.Close()
-		want := strings.Fields(string(b))
-		if len(want) == 0 || !strings.EqualFold(want[0], hex.EncodeToString(h.Sum(nil))) {
+		sumFile, _ := io.ReadAll(io.LimitReader(sumResp.Body, 4096))
+		sumResp.Body.Close()
+		want := strings.Fields(string(sumFile))
+		if len(want) == 0 || !strings.EqualFold(want[0], hex.EncodeToString(hash.Sum(nil))) {
 			return fmt.Errorf("checksum mismatch for %s", AssetName())
 		}
 	}
-	vctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	versionCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	vc := exec.CommandContext(vctx, tmp.Name(), "version")
-	vc.Env = []string{"PATH=/usr/bin:/bin"} // none of our secrets (SSHVAULT_PASSPHRASE)
-	out, err := vc.Output()
-	if err != nil || strings.TrimSpace(string(out)) != "sshvault "+r.Version {
+	versionCmd := exec.CommandContext(versionCtx, tmp.Name(), "version")
+	versionCmd.Env = []string{"PATH=/usr/bin:/bin"} // none of our secrets (SSHVAULT_PASSPHRASE)
+	out, err := versionCmd.Output()
+	if err != nil || strings.TrimSpace(string(out)) != "sshvault "+release.Version {
 		return fmt.Errorf("the downloaded binary does not work (reports %q)", strings.TrimSpace(string(out)))
 	}
 	return os.Rename(tmp.Name(), exe)
@@ -240,14 +240,14 @@ func Apply(ctx context.Context, r Release, exe, current string) error {
 
 // Check returns the newer release, or ok=false when current is the newest
 // (or a development build).
-func Check(ctx context.Context, current string) (r Release, ok bool, err error) {
+func Check(ctx context.Context, current string) (release Release, ok bool, err error) {
 	if !Released(current) {
-		return r, false, nil
+		return release, false, nil
 	}
-	r, err = Latest(ctx, current)
+	release, err = Latest(ctx, current)
 	if err != nil {
-		return r, false, err
+		return release, false, err
 	}
 	// a release whose binaries are still being built is not available yet
-	return r, r.AssetURL != "" && Newer(r.Version, current), nil
+	return release, release.AssetURL != "" && Newer(release.Version, current), nil
 }

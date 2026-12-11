@@ -40,9 +40,9 @@ func ParseRawKey(raw []byte, passphrase string) (any, error) {
 
 // SamePublic reports whether two authorized_keys lines hold the same key.
 func SamePublic(a, b string) bool {
-	ka, _, _, _, e1 := ssh.ParseAuthorizedKey([]byte(a))
-	kb, _, _, _, e2 := ssh.ParseAuthorizedKey([]byte(b))
-	return e1 == nil && e2 == nil && bytes.Equal(ka.Marshal(), kb.Marshal())
+	keyA, _, _, _, errA := ssh.ParseAuthorizedKey([]byte(a))
+	keyB, _, _, _, errB := ssh.ParseAuthorizedKey([]byte(b))
+	return errA == nil && errB == nil && bytes.Equal(keyA.Marshal(), keyB.Marshal())
 }
 
 // FindKind returns a live entry of a kind by exact name.
@@ -73,46 +73,47 @@ func (d *Document) UpsertKey(name string, raw []byte, passphrase string, force b
 	if err != nil {
 		return nil, err
 	}
-	e := d.FindKind(KindCredential, name)
-	if e == nil {
-		e = &Entry{ID: uuid.NewString(), Kind: KindCredential, Name: name}
-	} else if e.PublicKey != "" && !SamePublic(e.PublicKey, pub) && !force {
+	cred := d.FindKind(KindCredential, name)
+	switch {
+	case cred == nil:
+		cred = &Entry{ID: uuid.NewString(), Kind: KindCredential, Name: name}
+	case cred.PublicKey != "" && !SamePublic(cred.PublicKey, pub) && !force:
 		return nil, fmt.Errorf("%q already holds a different key (use --force to replace)", name)
-	} else if e.CredType == CredPassword && e.Password != "" && !force {
+	case cred.CredType == CredPassword && cred.Password != "" && !force:
 		return nil, fmt.Errorf("%q is a password credential (use --force to turn it into a key; its password is removed)", name)
 	}
-	e.SetType(CredKey)
-	e.PrivateKey, e.PublicKey, e.Passphrase = string(raw), pub, passphrase
-	d.Put(e)
-	return e, nil
+	cred.SetType(CredKey)
+	cred.PrivateKey, cred.PublicKey, cred.Passphrase = string(raw), pub, passphrase
+	d.Put(cred)
+	return cred, nil
 }
 
 // SetType changes a credential's type and drops the secrets of the old type
 // (a credential is either a key or a password). Everything else stays: name,
 // user, folder, notes, tags, the Termix link and the hosts that use it.
-func (e *Entry) SetType(t CredType) {
-	if e.CredType == t || (t == CredKey && e.CredType == "") {
-		e.CredType = t
+func (e *Entry) SetType(credType CredType) {
+	if e.CredType == credType || (credType == CredKey && e.CredType == "") {
+		e.CredType = credType
 		return
 	}
-	switch t {
+	switch credType {
 	case CredPassword:
 		e.PrivateKey, e.PublicKey, e.Passphrase = "", "", ""
 	case CredKey:
 		e.Password = ""
 	}
-	e.CredType = t
+	e.CredType = credType
 }
 
 // UpsertPublic records a public-only key credential (private half added later).
 func (d *Document) UpsertPublic(name, pub string) *Entry {
-	e := d.FindKind(KindCredential, name)
-	if e == nil {
-		e = &Entry{ID: uuid.NewString(), Kind: KindCredential, Name: name, CredType: CredKey}
+	cred := d.FindKind(KindCredential, name)
+	if cred == nil {
+		cred = &Entry{ID: uuid.NewString(), Kind: KindCredential, Name: name, CredType: CredKey}
 	}
-	if e.PrivateKey == "" {
-		e.PublicKey = strings.TrimSpace(pub)
+	if cred.PrivateKey == "" {
+		cred.PublicKey = strings.TrimSpace(pub)
 	}
-	d.Put(e)
-	return e
+	d.Put(cred)
+	return cred
 }

@@ -130,50 +130,58 @@ func NotAfterNow(t time.Time) time.Time {
 }
 
 // Put inserts or replaces an entry and stamps UpdatedAt.
-func (d *Document) Put(e *Entry) {
-	prev := e.UpdatedAt
+func (d *Document) Put(entry *Entry) {
+	prev := entry.UpdatedAt
 	for i, old := range d.Entries {
-		if old.ID == e.ID {
+		if old.ID == entry.ID {
 			if old.UpdatedAt.After(prev) {
 				prev = old.UpdatedAt
 			}
-			e.UpdatedAt = nextStamp(prev)
-			d.Entries[i] = e
+			entry.UpdatedAt = nextStamp(prev)
+			d.Entries[i] = entry
 			return
 		}
 	}
-	e.UpdatedAt = nextStamp(prev)
-	d.Entries = append(d.Entries, e)
+	entry.UpdatedAt = nextStamp(prev)
+	d.Entries = append(d.Entries, entry)
 }
 
 // PutAt is Put with an explicit timestamp (used when adopting remote state);
 // a time in the future is clamped to now.
-func (d *Document) PutAt(e *Entry, t time.Time) {
-	d.Put(e)
-	e.UpdatedAt = NotAfterNow(t)
+func (d *Document) PutAt(entry *Entry, stamp time.Time) {
+	d.Put(entry)
+	entry.UpdatedAt = NotAfterNow(stamp)
 }
 
 // Delete turns an entry into a tombstone, dropping its secrets, and clears
 // references to it (a host's credential or jump host).
 func (d *Document) Delete(id string) bool {
-	e := d.Get(id)
-	if e == nil || e.Deleted {
+	entry := d.Get(id)
+	if entry == nil || entry.Deleted {
 		return false
 	}
-	*e = Entry{ID: e.ID, Kind: e.Kind, Name: e.Name, TermixID: e.TermixID, TermixAccount: e.TermixAccount, Deleted: true, UpdatedAt: nextStamp(e.UpdatedAt)}
-	for _, o := range d.Entries {
-		if o.Deleted {
+	*entry = Entry{
+		ID:            entry.ID,
+		Kind:          entry.Kind,
+		Name:          entry.Name,
+		TermixID:      entry.TermixID,
+		TermixAccount: entry.TermixAccount,
+		Deleted:       true,
+		UpdatedAt:     nextStamp(entry.UpdatedAt),
+	}
+	for _, other := range d.Entries {
+		if other.Deleted {
 			continue
 		}
 		changed := false
-		if o.CredentialID == id {
-			o.CredentialID, changed = "", true
+		if other.CredentialID == id {
+			other.CredentialID, changed = "", true
 		}
-		if o.JumpHost == id {
-			o.JumpHost, changed = "", true
+		if other.JumpHost == id {
+			other.JumpHost, changed = "", true
 		}
 		if changed {
-			o.UpdatedAt = nextStamp(o.UpdatedAt)
+			other.UpdatedAt = nextStamp(other.UpdatedAt)
 		}
 	}
 	return true
@@ -182,30 +190,30 @@ func (d *Document) Delete(id string) bool {
 // Clone returns a deep copy, so long operations can work without sharing
 // memory with goroutines that read the original.
 func (d *Document) Clone() *Document {
-	c := &Document{Version: d.Version, Entries: make([]*Entry, len(d.Entries))}
-	for i, e := range d.Entries {
-		x := *e
-		x.Tags = append([]string(nil), e.Tags...)
-		x.Patterns = append([]string(nil), e.Patterns...)
-		c.Entries[i] = &x
+	clone := &Document{Version: d.Version, Entries: make([]*Entry, len(d.Entries))}
+	for i, entry := range d.Entries {
+		copied := *entry
+		copied.Tags = append([]string(nil), entry.Tags...)
+		copied.Patterns = append([]string(nil), entry.Patterns...)
+		clone.Entries[i] = &copied
 	}
-	return c
+	return clone
 }
 
 // DropDangling clears references to missing or deleted entries; it reports
 // whether anything changed.
 func (d *Document) DropDangling() bool {
 	changed := false
-	ok := func(id string) bool { e := d.Get(id); return e != nil && !e.Deleted }
-	for _, e := range d.Entries {
-		if e.Deleted {
+	isLive := func(id string) bool { entry := d.Get(id); return entry != nil && !entry.Deleted }
+	for _, entry := range d.Entries {
+		if entry.Deleted {
 			continue
 		}
-		if e.CredentialID != "" && !ok(e.CredentialID) {
-			e.CredentialID, changed = "", true
+		if entry.CredentialID != "" && !isLive(entry.CredentialID) {
+			entry.CredentialID, changed = "", true
 		}
-		if e.JumpHost != "" && (!ok(e.JumpHost) || e.JumpHost == e.ID) {
-			e.JumpHost, changed = "", true
+		if entry.JumpHost != "" && (!isLive(entry.JumpHost) || entry.JumpHost == entry.ID) {
+			entry.JumpHost, changed = "", true
 		}
 	}
 	return changed
@@ -215,15 +223,18 @@ func (d *Document) DropDangling() bool {
 // tie a tombstone wins. It reports whether d changed.
 func (d *Document) Merge(other *Document) bool {
 	changed := false
-	for _, oe := range other.Entries {
-		mine := d.Get(oe.ID)
-		switch {
-		case mine == nil:
-			c := *oe
-			d.Entries = append(d.Entries, &c)
+	for _, theirs := range other.Entries {
+		mine := d.Get(theirs.ID)
+		if mine == nil {
+			copied := *theirs
+			d.Entries = append(d.Entries, &copied)
 			changed = true
-		case oe.UpdatedAt.After(mine.UpdatedAt) || (oe.UpdatedAt.Equal(mine.UpdatedAt) && oe.Deleted && !mine.Deleted):
-			*mine = *oe
+			continue
+		}
+		newer := theirs.UpdatedAt.After(mine.UpdatedAt)
+		tombstoneWinsTie := theirs.UpdatedAt.Equal(mine.UpdatedAt) && theirs.Deleted && !mine.Deleted
+		if newer || tombstoneWinsTie {
+			*mine = *theirs
 			changed = true
 		}
 	}

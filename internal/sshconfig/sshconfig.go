@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/hatsuraide/sshvault/internal/vault"
@@ -37,19 +36,19 @@ func Alias(s string) string {
 
 // PubFile is the file name for a credential's public key. It contains the
 // entry ID so two names that sanitise alike never share (or overwrite) a file.
-func PubFile(c *vault.Entry) string {
-	id := c.ID
+func PubFile(cred *vault.Entry) string {
+	id := cred.ID
 	if len(id) > 8 {
 		id = id[:8]
 	}
-	return Alias(c.Name) + "-" + Alias(id) + ".pub"
+	return Alias(cred.Name) + "-" + Alias(id) + ".pub"
 }
 
-func quote(p string) string {
-	if strings.ContainsAny(p, " \t") {
-		return `"` + p + `"`
+func quote(path string) string {
+	if strings.ContainsAny(path, " \t") {
+		return `"` + path + `"`
 	}
-	return p
+	return path
 }
 
 // SudoHint is the line that tells readers of the config (people and AI
@@ -58,37 +57,37 @@ const SudoHint = "# Run a command as root on a host: sshvault sudo <Host> -- <co
 	"# (sshvault enters the sudo password itself; it is never shown.)\n"
 
 type item struct {
-	e       *vault.Entry
-	alias   string
-	addr    string   // HostName repeated as a Host pattern, so `ssh <address>` matches too
-	pats    []string // the host's own valid patterns that are kept
-	dropped []string // notes on patterns left out
+	host     *vault.Entry
+	alias    string
+	address  string   // HostName repeated as a Host pattern, so `ssh <address>` matches too
+	patterns []string // the host's own valid patterns that are kept
+	dropped  []string // notes on patterns left out
 }
 
 // plan picks the hosts that are rendered: specific ones (with a HostName and a
 // unique alias) and pattern-only ones. Invalid hosts are reported in skipped.
 func plan(doc *vault.Document) (specific, generic []item, skipped [][2]string) {
 	used := map[string]bool{} // lower case: ssh matches host names case-insensitively
-	for _, h := range doc.Live(vault.KindHost) {
-		if h.Hostname != "" && !vault.ValidHostname(h.Hostname) {
-			skipped = append(skipped, [2]string{Alias(h.Name), "invalid hostname"})
+	for _, host := range doc.Live(vault.KindHost) {
+		if host.Hostname != "" && !vault.ValidHostname(host.Hostname) {
+			skipped = append(skipped, [2]string{Alias(host.Name), "invalid hostname"})
 			continue
 		}
-		if user := EffectiveUser(doc, h); user != "" && !vault.ValidUser(user) {
-			skipped = append(skipped, [2]string{Alias(h.Name), "invalid user"})
+		if user := EffectiveUser(doc, host); user != "" && !vault.ValidUser(user) {
+			skipped = append(skipped, [2]string{Alias(host.Name), "invalid user"})
 			continue
 		}
-		it := item{e: h, pats: validPatterns(h.Patterns)}
-		if h.Hostname != "" {
-			base := Alias(h.Name)
-			it.alias = base
-			for n := 2; used[strings.ToLower(it.alias)]; n++ {
-				it.alias = fmt.Sprintf("%s-%d", base, n)
+		planned := item{host: host, patterns: validPatterns(host.Patterns)}
+		if host.Hostname != "" {
+			base := Alias(host.Name)
+			planned.alias = base
+			for n := 2; used[strings.ToLower(planned.alias)]; n++ {
+				planned.alias = fmt.Sprintf("%s-%d", base, n)
 			}
-			used[strings.ToLower(it.alias)] = true
-			specific = append(specific, it)
-		} else if len(it.pats) > 0 {
-			generic = append(generic, it)
+			used[strings.ToLower(planned.alias)] = true
+			specific = append(specific, planned)
+		} else if len(planned.patterns) > 0 {
+			generic = append(generic, planned)
 		}
 	}
 	addAddresses(specific, generic)
@@ -106,27 +105,29 @@ func plan(doc *vault.Document) (specific, generic []item, skipped [][2]string) {
 // or literal pattern. (Wildcard patterns of other hosts give way: see
 // dropOverlaps.)
 func addAddresses(specific, generic []item) {
+	all := append(append([]item{}, specific...), generic...)
 	count := map[string]int{}
-	for _, it := range append(append([]item{}, specific...), generic...) {
-		count[strings.ToLower(it.e.Hostname)]++
+	for _, planned := range all {
+		count[strings.ToLower(planned.host.Hostname)]++
 	}
 	for i := range specific {
-		h := specific[i].e.Hostname
-		if count[strings.ToLower(h)] != 1 || strings.ContainsAny(h, "*?!,") || strings.EqualFold(h, specific[i].alias) {
+		hostname := specific[i].host.Hostname
+		unique := count[strings.ToLower(hostname)] == 1
+		if !unique || strings.ContainsAny(hostname, "*?!,") || strings.EqualFold(hostname, specific[i].alias) {
 			continue
 		}
 		clash := false
-		for j, o := range append(append([]item{}, specific...), generic...) {
+		for j, other := range all {
 			if j == i {
 				continue
 			}
-			if strings.EqualFold(o.alias, h) || containsFold(o.pats, h) {
+			if strings.EqualFold(other.alias, hostname) || containsFold(other.patterns, hostname) {
 				clash = true
 				break
 			}
 		}
 		if !clash {
-			specific[i].addr = h
+			specific[i].address = hostname
 		}
 	}
 }
@@ -137,26 +138,26 @@ func addAddresses(specific, generic []item) {
 func dropOverlaps(specific []item) {
 	for i := range specific {
 		var keep []string
-		for _, p := range specific[i].pats {
+		for _, pattern := range specific[i].patterns {
 			hit := ""
-			if !strings.HasPrefix(p, "!") {
-				for j, o := range specific {
+			if !strings.HasPrefix(pattern, "!") {
+				for j, other := range specific {
 					if j == i {
 						continue
 					}
-					if globMatch(p, o.alias) || (o.addr != "" && globMatch(p, o.addr)) {
-						hit = o.alias
+					if globMatch(pattern, other.alias) || (other.address != "" && globMatch(pattern, other.address)) {
+						hit = other.alias
 						break
 					}
 				}
 			}
 			if hit != "" {
-				specific[i].dropped = append(specific[i].dropped, fmt.Sprintf("pattern %q left out: it also matches host %s", p, hit))
+				specific[i].dropped = append(specific[i].dropped, fmt.Sprintf("pattern %q left out: it also matches host %s", pattern, hit))
 				continue
 			}
-			keep = append(keep, p)
+			keep = append(keep, pattern)
 		}
-		specific[i].pats = keep
+		specific[i].patterns = keep
 	}
 }
 
@@ -171,33 +172,32 @@ func containsFold(list []string, s string) bool {
 
 // globMatch is ssh's pattern match: * is any run of characters, ? exactly
 // one, case-insensitive.
-func globMatch(pat, s string) bool {
-	pat, s = strings.ToLower(pat), strings.ToLower(s)
-	var m func(p, s string) bool
-	m = func(p, s string) bool {
-		for len(p) > 0 {
-			switch p[0] {
+func globMatch(pattern, name string) bool {
+	var match func(pattern, name string) bool
+	match = func(pattern, name string) bool {
+		for len(pattern) > 0 {
+			switch pattern[0] {
 			case '*':
-				for k := 0; k <= len(s); k++ {
-					if m(p[1:], s[k:]) {
+				for k := 0; k <= len(name); k++ {
+					if match(pattern[1:], name[k:]) {
 						return true
 					}
 				}
 				return false
 			case '?':
-				if s == "" {
+				if name == "" {
 					return false
 				}
 			default:
-				if s == "" || s[0] != p[0] {
+				if name == "" || name[0] != pattern[0] {
 					return false
 				}
 			}
-			p, s = p[1:], s[1:]
+			pattern, name = pattern[1:], name[1:]
 		}
-		return s == ""
+		return name == ""
 	}
-	return m(pat, s)
+	return match(strings.ToLower(pattern), strings.ToLower(name))
 }
 
 // Aliases maps host IDs to the Host alias they get in the rendered config.
@@ -205,8 +205,8 @@ func globMatch(pat, s string) bool {
 func Aliases(doc *vault.Document) map[string]string {
 	specific, _, _ := plan(doc)
 	out := map[string]string{}
-	for _, it := range specific {
-		out[it.e.ID] = it.alias
+	for _, planned := range specific {
+		out[planned.host.ID] = planned.alias
 	}
 	return out
 }
@@ -214,98 +214,98 @@ func Aliases(doc *vault.Document) map[string]string {
 // Render returns the config text. pubPath maps a credential to the path of its
 // public key file (callers write those files; see Write).
 func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
-	var b strings.Builder
-	b.WriteString(Header)
-	b.WriteString(SudoHint)
+	var out strings.Builder
+	out.WriteString(Header)
+	out.WriteString(SudoHint)
 
 	specific, generic, skipped := plan(doc)
-	for _, s := range skipped {
-		fmt.Fprintf(&b, "\n# skipped %q: %s\n", s[0], s[1])
+	for _, skip := range skipped {
+		fmt.Fprintf(&out, "\n# skipped %q: %s\n", skip[0], skip[1])
 	}
 	aliasOf := map[string]string{}
-	for _, it := range specific {
-		aliasOf[it.e.ID] = it.alias
+	for _, planned := range specific {
+		aliasOf[planned.host.ID] = planned.alias
 	}
 
-	for _, it := range append(specific, generic...) {
-		h := it.e
-		var pats []string
-		if it.alias != "" {
-			pats = append(pats, it.alias)
+	for _, planned := range append(specific, generic...) {
+		host := planned.host
+		var patterns []string
+		if planned.alias != "" {
+			patterns = append(patterns, planned.alias)
 		}
-		if it.addr != "" {
-			pats = append(pats, it.addr)
+		if planned.address != "" {
+			patterns = append(patterns, planned.address)
 		}
-		pats = append(pats, it.pats...)
-		b.WriteString("\n")
-		for _, n := range it.dropped {
-			fmt.Fprintf(&b, "# %s\n", n)
+		patterns = append(patterns, planned.patterns...)
+		out.WriteString("\n")
+		for _, note := range planned.dropped {
+			fmt.Fprintf(&out, "# %s\n", note)
 		}
-		fmt.Fprintf(&b, "Host %s\n", strings.Join(pats, " "))
-		if it.alias != "" && h.SudoPassword != "" {
-			fmt.Fprintf(&b, "    # sudo: sshvault sudo %s -- <command>\n", it.alias)
+		fmt.Fprintf(&out, "Host %s\n", strings.Join(patterns, " "))
+		if planned.alias != "" && host.SudoPassword != "" {
+			fmt.Fprintf(&out, "    # sudo: sshvault sudo %s -- <command>\n", planned.alias)
 		}
-		if h.Hostname != "" {
-			fmt.Fprintf(&b, "    HostName %s\n", h.Hostname)
+		if host.Hostname != "" {
+			fmt.Fprintf(&out, "    HostName %s\n", host.Hostname)
 		}
-		if h.Port > 0 && h.Port != 22 && h.Port < 65536 {
-			fmt.Fprintf(&b, "    Port %d\n", h.Port)
+		if host.Port > 0 && host.Port != 22 && host.Port < 65536 {
+			fmt.Fprintf(&out, "    Port %d\n", host.Port)
 		}
-		if user := EffectiveUser(doc, h); user != "" {
-			fmt.Fprintf(&b, "    User %s\n", user)
+		if user := EffectiveUser(doc, host); user != "" {
+			fmt.Fprintf(&out, "    User %s\n", user)
 		}
-		if c := doc.Get(h.CredentialID); c != nil && !c.Deleted && c.CredType == vault.CredKey {
-			if _, ok := vault.CanonicalPublicKey(c.PublicKey); ok {
-				fmt.Fprintf(&b, "    IdentityFile %s\n    IdentitiesOnly yes\n", quote(pubPath(c)))
+		if cred := doc.Get(host.CredentialID); cred != nil && !cred.Deleted && cred.CredType == vault.CredKey {
+			if _, ok := vault.CanonicalPublicKey(cred.PublicKey); ok {
+				fmt.Fprintf(&out, "    IdentityFile %s\n    IdentitiesOnly yes\n", quote(pubPath(cred)))
 			}
 		}
-		if j := jumpAlias(doc, h, aliasOf); j != "" {
-			fmt.Fprintf(&b, "    ProxyJump %s\n", j)
+		if jump := jumpAlias(doc, host, aliasOf); jump != "" {
+			fmt.Fprintf(&out, "    ProxyJump %s\n", jump)
 		}
 	}
-	return b.String()
+	return out.String()
 }
 
-// EffectiveUser is the login user of h: its own, else its credential's.
-func EffectiveUser(doc *vault.Document, h *vault.Entry) string {
-	if h.User != "" {
-		return h.User
+// EffectiveUser is the login user of host: its own, else its credential's.
+func EffectiveUser(doc *vault.Document, host *vault.Entry) string {
+	if host.User != "" {
+		return host.User
 	}
-	if c := doc.Get(h.CredentialID); c != nil && !c.Deleted {
-		return c.Username
+	if cred := doc.Get(host.CredentialID); cred != nil && !cred.Deleted {
+		return cred.Username
 	}
 	return ""
 }
 
-func validPatterns(in []string) []string {
+func validPatterns(patterns []string) []string {
 	var out []string
-	for _, p := range in {
-		if vault.ValidPattern(p) {
-			out = append(out, p)
+	for _, pattern := range patterns {
+		if vault.ValidPattern(pattern) {
+			out = append(out, pattern)
 		}
 	}
 	return out
 }
 
 // jumpAlias returns the ProxyJump target, or "" if there is none, it is not
-// rendered, or following the chain leads back to h (a loop).
-func jumpAlias(doc *vault.Document, h *vault.Entry, aliasOf map[string]string) string {
-	if h.JumpHost == "" {
+// rendered, or following the chain leads back to host (a loop).
+func jumpAlias(doc *vault.Document, host *vault.Entry, aliasOf map[string]string) string {
+	if host.JumpHost == "" {
 		return ""
 	}
-	seen := map[string]bool{h.ID: true}
-	for id := h.JumpHost; id != ""; {
+	seen := map[string]bool{host.ID: true}
+	for id := host.JumpHost; id != ""; {
 		if seen[id] {
 			return ""
 		}
 		seen[id] = true
-		j := doc.Get(id)
-		if j == nil || j.Deleted {
+		hop := doc.Get(id)
+		if hop == nil || hop.Deleted {
 			return ""
 		}
-		id = j.JumpHost
+		id = hop.JumpHost
 	}
-	return aliasOf[h.JumpHost]
+	return aliasOf[host.JumpHost]
 }
 
 // Write renders the config to outPath and public key files into pubDir,
@@ -318,25 +318,26 @@ func Write(doc *vault.Document, outPath, pubDir string) error {
 		return err
 	}
 	want := map[string]bool{}
-	pubPath := func(c *vault.Entry) string { return filepath.Join(pubDir, PubFile(c)) }
-	for _, c := range doc.Live(vault.KindCredential) {
-		if c.CredType != vault.CredKey {
+	pubPath := func(cred *vault.Entry) string { return filepath.Join(pubDir, PubFile(cred)) }
+	for _, cred := range doc.Live(vault.KindCredential) {
+		if cred.CredType != vault.CredKey {
 			continue
 		}
-		pub, ok := vault.CanonicalPublicKey(c.PublicKey)
+		pub, ok := vault.CanonicalPublicKey(cred.PublicKey)
 		if !ok {
 			continue
 		}
-		p := pubPath(c)
-		want[p] = true
-		if err := writeIfChanged(p, []byte(pub+"\n"), 0o644); err != nil {
+		path := pubPath(cred)
+		want[path] = true
+		if err := writeIfChanged(path, []byte(pub+"\n"), 0o644); err != nil {
 			return err
 		}
 	}
-	if ents, err := os.ReadDir(pubDir); err == nil {
-		for _, e := range ents {
-			if p := filepath.Join(pubDir, e.Name()); !want[p] && e.Type().IsRegular() && strings.HasSuffix(e.Name(), ".pub") {
-				os.Remove(p)
+	if dirEntries, err := os.ReadDir(pubDir); err == nil {
+		for _, dirEntry := range dirEntries {
+			path := filepath.Join(pubDir, dirEntry.Name())
+			if !want[path] && dirEntry.Type().IsRegular() && strings.HasSuffix(dirEntry.Name(), ".pub") {
+				os.Remove(path)
 			}
 		}
 	}
@@ -351,22 +352,20 @@ func writeIfChanged(path string, data []byte, mode os.FileMode) error {
 		return nil
 	}
 	// a unique temp file: the daemon and the CLI may write at the same time
-	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
+	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	_, err = tmp.Write(data)
 	if err == nil {
-		err = f.Chmod(mode)
+		err = tmp.Chmod(mode)
 	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
 	if err != nil {
-		os.Remove(f.Name())
+		os.Remove(tmp.Name())
 		return err
 	}
-	return os.Rename(f.Name(), path)
+	return os.Rename(tmp.Name(), path)
 }
-
-var _ = sort.Strings

@@ -11,30 +11,30 @@ import (
 func init() { WorkFactor = 10 }
 
 func TestRoundTripAndWrongPassphrase(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "v.svlt")
-	s, err := Create(p, "pw")
+	path := filepath.Join(t.TempDir(), "v.svlt")
+	store, err := Create(path, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.Doc.Put(&Entry{ID: "1", Kind: KindCredential, Name: "k", CredType: CredKey, PrivateKey: "SECRET"})
-	if err := s.Save(); err != nil {
+	store.Doc.Put(&Entry{ID: "1", Kind: KindCredential, Name: "k", CredType: CredKey, PrivateKey: "SECRET"})
+	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := os.ReadFile(p)
+	raw, _ := os.ReadFile(path)
 	if len(raw) == 0 || bytes.Contains(raw, []byte("SECRET")) {
 		t.Fatal("vault file must be encrypted")
 	}
-	if st, _ := os.Stat(p); st.Mode().Perm() != 0o600 {
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
 		t.Fatalf("mode %v", st.Mode())
 	}
-	o, err := Open(p, "pw")
+	o, err := Open(path, "pw")
 	if err != nil || o.Doc.Find("k").PrivateKey != "SECRET" {
 		t.Fatalf("open: %v", err)
 	}
-	if _, err := Open(p, "bad"); err != ErrWrongPassphrase {
+	if _, err := Open(path, "bad"); err != ErrWrongPassphrase {
 		t.Fatalf("want ErrWrongPassphrase, got %v", err)
 	}
-	if _, err := Create(p, "pw"); err == nil {
+	if _, err := Create(path, "pw"); err == nil {
 		t.Fatal("Create must not overwrite")
 	}
 }
@@ -67,57 +67,57 @@ func TestMergeNewestWinsAndTombstones(t *testing.T) {
 }
 
 func TestDeleteDropsSecrets(t *testing.T) {
-	d := NewDocument()
-	d.Put(&Entry{ID: "1", Kind: KindCredential, Name: "k", PrivateKey: "S", Password: "P"})
-	d.Delete("1")
-	e := d.Get("1")
-	if !e.Deleted || e.PrivateKey != "" || e.Password != "" || len(d.Live("")) != 0 {
-		t.Fatalf("%+v", e)
+	doc := NewDocument()
+	doc.Put(&Entry{ID: "1", Kind: KindCredential, Name: "k", PrivateKey: "S", Password: "P"})
+	doc.Delete("1")
+	entry := doc.Get("1")
+	if !entry.Deleted || entry.PrivateKey != "" || entry.Password != "" || len(doc.Live("")) != 0 {
+		t.Fatalf("%+v", entry)
 	}
 }
 
 func TestOpenMergesConflictedCopy(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, "vault.svlt")
-	s, _ := Create(p, "pw")
-	s.Doc.Put(&Entry{ID: "a", Kind: KindHost, Name: "a"})
-	s.Save()
-	data, _ := os.ReadFile(p)
-	cp := filepath.Join(dir, "vault (conflicted copy 2026-12-10).svlt")
-	os.WriteFile(cp, data, 0o600)
+	path := filepath.Join(dir, "vault.svlt")
+	store, _ := Create(path, "pw")
+	store.Doc.Put(&Entry{ID: "a", Kind: KindHost, Name: "a"})
+	store.Save()
+	data, _ := os.ReadFile(path)
+	copyPath := filepath.Join(dir, "vault (conflicted copy 2026-12-10).svlt")
+	os.WriteFile(copyPath, data, 0o600)
 
 	// edit the conflicted copy on "another device"
 	other, _ := Decrypt(data, "pw")
 	other.Put(&Entry{ID: "b", Kind: KindHost, Name: "b"})
 	enc, _ := Encrypt(other, "pw")
-	os.WriteFile(cp, enc, 0o600)
+	os.WriteFile(copyPath, enc, 0o600)
 
-	m, err := Open(p, "pw")
+	m, err := Open(path, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if m.Doc.Find("a") == nil || m.Doc.Find("b") == nil {
 		t.Fatal("entries lost in merge")
 	}
-	if _, err := os.Stat(cp); !os.IsNotExist(err) {
+	if _, err := os.Stat(copyPath); !os.IsNotExist(err) {
 		t.Fatal("merged conflicted copy should be removed")
 	}
 }
 
 func TestSaveMergedKeepsConcurrentEdits(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "v.svlt")
-	a, _ := Create(p, "pw")
+	path := filepath.Join(t.TempDir(), "v.svlt")
+	a, _ := Create(path, "pw")
 	a.Doc.Put(&Entry{ID: "1", Kind: KindHost, Name: "one"})
 	a.Save()
 	// another device/process writes entry 2 while "a" works on entry 3
-	b, _ := Open(p, "pw")
+	b, _ := Open(path, "pw")
 	b.Doc.Put(&Entry{ID: "2", Kind: KindHost, Name: "two"})
 	b.Save()
 	a.Doc.Put(&Entry{ID: "3", Kind: KindHost, Name: "three"})
 	if err := a.SaveMerged(); err != nil {
 		t.Fatal(err)
 	}
-	c, _ := Open(p, "pw")
+	c, _ := Open(path, "pw")
 	if len(c.Doc.Live("")) != 3 {
 		t.Fatalf("lost an edit: %d entries", len(c.Doc.Live("")))
 	}
@@ -125,24 +125,24 @@ func TestSaveMergedKeepsConcurrentEdits(t *testing.T) {
 
 // Several writers that each loaded the vault earlier must not lose each other's entries.
 func TestConcurrentWritersKeepEverything(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "v.svlt")
-	if _, err := Create(p, "pw"); err != nil {
+	path := filepath.Join(t.TempDir(), "v.svlt")
+	if _, err := Create(path, "pw"); err != nil {
 		t.Fatal(err)
 	}
 	const n = 8
 	stores := make([]*Store, n)
 	for i := range stores {
-		s, err := Open(p, "pw")
+		store, err := Open(path, "pw")
 		if err != nil {
 			t.Fatal(err)
 		}
-		stores[i] = s
+		stores[i] = store
 	}
 	done := make(chan error, n)
-	for i, s := range stores {
+	for i, store := range stores {
 		go func() {
-			s.Doc.Put(&Entry{ID: string(rune('a' + i)), Kind: KindHost, Name: string(rune('a' + i))})
-			done <- s.Save()
+			store.Doc.Put(&Entry{ID: string(rune('a' + i)), Kind: KindHost, Name: string(rune('a' + i))})
+			done <- store.Save()
 		}()
 	}
 	for range stores {
@@ -150,33 +150,33 @@ func TestConcurrentWritersKeepEverything(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	final, _ := Open(p, "pw")
+	final, _ := Open(path, "pw")
 	if got := len(final.Doc.Live("")); got != n {
 		t.Fatalf("lost writes: %d of %d entries survived", got, n)
 	}
 }
 
 func TestSavingOverGarbageOrWrongPassphraseRefuses(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "v.svlt")
-	s, _ := Create(p, "pw")
-	os.WriteFile(p, []byte("not a vault"), 0o600)
-	if err := s.Save(); err == nil {
+	path := filepath.Join(t.TempDir(), "v.svlt")
+	store, _ := Create(path, "pw")
+	os.WriteFile(path, []byte("not a vault"), 0o600)
+	if err := store.Save(); err == nil {
 		t.Fatal("must not overwrite a file it cannot decrypt")
 	}
-	if b, _ := os.ReadFile(p); string(b) != "not a vault" {
+	if b, _ := os.ReadFile(path); string(b) != "not a vault" {
 		t.Fatal("file was overwritten")
 	}
 }
 
 func TestDeleteClearsReferences(t *testing.T) {
-	d := NewDocument()
-	d.Put(&Entry{ID: "c", Kind: KindCredential, Name: "c"})
-	d.Put(&Entry{ID: "j", Kind: KindHost, Name: "j", Hostname: "j"})
-	d.Put(&Entry{ID: "h", Kind: KindHost, Name: "h", Hostname: "h", CredentialID: "c", JumpHost: "j"})
-	d.Delete("c")
-	d.Delete("j")
-	if h := d.Get("h"); h.CredentialID != "" || h.JumpHost != "" {
-		t.Fatalf("dangling references: %+v", h)
+	doc := NewDocument()
+	doc.Put(&Entry{ID: "c", Kind: KindCredential, Name: "c"})
+	doc.Put(&Entry{ID: "j", Kind: KindHost, Name: "j", Hostname: "j"})
+	doc.Put(&Entry{ID: "h", Kind: KindHost, Name: "h", Hostname: "h", CredentialID: "c", JumpHost: "j"})
+	doc.Delete("c")
+	doc.Delete("j")
+	if host := doc.Get("h"); host.CredentialID != "" || host.JumpHost != "" {
+		t.Fatalf("dangling references: %+v", host)
 	}
 }
 

@@ -59,9 +59,9 @@ func shQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) 
 // The output of `sudo -v` is discarded: it is the only step that sees the
 // password, so nothing it prints can carry the password back.
 func sudoScript(ready string, args []string) string {
-	q := make([]string, len(args))
-	for i, a := range args {
-		q[i] = shQuote(a)
+	quoted := make([]string, len(args))
+	for i, arg := range args {
+		quoted[i] = shQuote(arg)
 	}
 	return "printf '%s\\n' " + shQuote(ready) + "\n" +
 		"IFS= read -r p\n" +
@@ -71,7 +71,7 @@ func sudoScript(ready string, args []string) string {
 		"unset p\n" +
 		"parent=$PPID\n" +
 		"exec 3<&0\n" + // a background job would get /dev/null as stdin
-		"sudo -n -- " + strings.Join(q, " ") + " <&3 3<&- &\n" +
+		"sudo -n -- " + strings.Join(quoted, " ") + " <&3 3<&- &\n" +
 		"pid=$!\n" +
 		"exec 3<&-\n" +
 		"( while kill -0 \"$parent\" 2>/dev/null; do sleep 1; done; kill -TERM \"$pid\" 2>/dev/null ) </dev/null >/dev/null 2>&1 &\n" +
@@ -95,15 +95,15 @@ func sudoRemoteCommand(ready string, args []string) string {
 func findSudoHost(doc *vault.Document, ref string, aliases map[string]string) *vault.Entry {
 	hosts := doc.Live(vault.KindHost)
 	for _, match := range []func(*vault.Entry) bool{
-		func(h *vault.Entry) bool { return h.Name == ref },
-		func(h *vault.Entry) bool { return aliases[h.ID] == ref },
-		func(h *vault.Entry) bool {
-			return strings.EqualFold(h.Name, ref) || strings.EqualFold(aliases[h.ID], ref)
+		func(host *vault.Entry) bool { return host.Name == ref },
+		func(host *vault.Entry) bool { return aliases[host.ID] == ref },
+		func(host *vault.Entry) bool {
+			return strings.EqualFold(host.Name, ref) || strings.EqualFold(aliases[host.ID], ref)
 		},
 	} {
-		for _, h := range hosts {
-			if match(h) {
-				return h
+		for _, host := range hosts {
+			if match(host) {
+				return host
 			}
 		}
 	}
@@ -112,12 +112,12 @@ func findSudoHost(doc *vault.Document, ref string, aliases map[string]string) *v
 		addr = addr[i+1:]
 	}
 	var found *vault.Entry
-	for _, h := range hosts {
-		if strings.EqualFold(h.Hostname, addr) {
+	for _, host := range hosts {
+		if strings.EqualFold(host.Hostname, addr) {
 			if found != nil {
 				return nil // ambiguous: the caller must use the name
 			}
-			found = h
+			found = host
 		}
 	}
 	return found
@@ -125,8 +125,8 @@ func findSudoHost(doc *vault.Document, ref string, aliases map[string]string) *v
 
 // sudoAllowed reads the setting fresh, so turning it off takes effect at once.
 func (d *Daemon) sudoAllowed() bool {
-	if s, err := settings.Load(); err == nil {
-		return s.SudoCommand
+	if current, err := settings.Load(); err == nil {
+		return current.SudoCommand
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -147,7 +147,7 @@ func (d *Daemon) agentSocketForSSH() string {
 // programs can change), and the entry's address, port and user are given on
 // the command line, where they win over any config block: the password goes
 // to the host it belongs to, whatever patterns overlap.
-func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader) (int, error) {
+func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Reader) (int, error) {
 	if len(files) != 2 {
 		return -1, errors.New("sudo needs the caller's stdout and stderr")
 	}
@@ -158,21 +158,21 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 		return -1, errors.New("sshvault sudo is turned off (setting sudoCommand)")
 	}
 	d.mu.Lock()
-	st := d.store
+	store := d.store
 	sock := d.agentSocketForSSH()
 	cfgPath := d.cfg.SSHConfigPath
 	d.mu.Unlock()
-	if st == nil {
+	if store == nil {
 		return -1, errors.New("the daemon is locked; run: sshvault unlock")
 	}
-	aliases := sshconfig.Aliases(st.Doc)
-	h := findSudoHost(st.Doc, req.Host, aliases)
-	if h == nil {
+	aliases := sshconfig.Aliases(store.Doc)
+	host := findSudoHost(store.Doc, req.Host, aliases)
+	if host == nil {
 		return -1, fmt.Errorf("no host %q (use a host name from: sshvault list hosts)", req.Host)
 	}
-	alias := aliases[h.ID]
+	alias := aliases[host.ID]
 	if alias == "" {
-		return -1, fmt.Errorf("host %q has no address", h.Name)
+		return -1, fmt.Errorf("host %q has no address", host.Name)
 	}
 	if _, err := os.Stat(cfgPath); err != nil {
 		return -1, fmt.Errorf("the generated ssh config is missing (%v); run: sshvault config", err)
@@ -181,29 +181,29 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 	if err != nil {
 		return -1, err
 	}
-	pw := h.SudoPassword
+	sudoPassword := host.SudoPassword
 
 	args := []string{"-F", cfgPath, "-T",
 		"-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "HostName=" + h.Hostname}
-	if h.Port > 0 && h.Port < 65536 {
-		args = append(args, "-o", fmt.Sprintf("Port=%d", h.Port))
+		"-o", "HostName=" + host.Hostname}
+	if host.Port > 0 && host.Port < 65536 {
+		args = append(args, "-o", fmt.Sprintf("Port=%d", host.Port))
 	}
-	if u := sshconfig.EffectiveUser(st.Doc, h); u != "" {
-		args = append(args, "-o", "User="+u)
+	if user := sshconfig.EffectiveUser(store.Doc, host); user != "" {
+		args = append(args, "-o", "User="+user)
 	}
 	ready := "sshvault-ready-" + randHex(16)
 	args = append(args, alias, sudoRemoteCommand(ready, req.Args))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go cancelWhenPeerExits(ctx, c, cancel)
+	go cancelWhenPeerExits(ctx, conn, cancel)
 
 	cmd := exec.CommandContext(ctx, sshBin, args...)
 	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+sock)
-	out := newReadyWriter(files[0], ready)
-	cmd.Stdout, cmd.Stderr = out, files[1]
-	in, err := cmd.StdinPipe()
+	stdout := newReadyWriter(files[0], ready)
+	cmd.Stdout, cmd.Stderr = stdout, files[1]
+	sshStdin, err := cmd.StdinPipe()
 	if err != nil {
 		return -1, err
 	}
@@ -215,22 +215,22 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 		// the password line once the remote script runs, then the caller's
 		// stdin; Wait closes the pipe when ssh exits, which ends this copy
 		select {
-		case <-out.ready:
-			if _, err := io.WriteString(in, pw+"\n"); err == nil {
-				io.Copy(in, stdin)
+		case <-stdout.ready:
+			if _, err := io.WriteString(sshStdin, sudoPassword+"\n"); err == nil {
+				io.Copy(sshStdin, stdin)
 			}
 		case <-done:
 		}
-		in.Close()
+		sshStdin.Close()
 	}()
 	err = cmd.Wait()
 	close(done)
-	out.Close()
+	stdout.Close()
 	code := 0
-	var ee *exec.ExitError
+	var exitErr *exec.ExitError
 	switch {
-	case errors.As(err, &ee):
-		if code = ee.ExitCode(); code < 0 {
+	case errors.As(err, &exitErr):
+		if code = exitErr.ExitCode(); code < 0 {
 			code = 255 // killed by a signal
 		}
 	case err != nil:
@@ -241,11 +241,11 @@ func (d *Daemon) sudo(c net.Conn, req ctlReq, files []*os.File, stdin io.Reader)
 }
 
 func randHex(n int) string {
-	b := make([]byte, n)
-	if _, err := rand.Read(b); err != nil {
+	random := make([]byte, n)
+	if _, err := rand.Read(random); err != nil {
 		panic(err)
 	}
-	return hex.EncodeToString(b)
+	return hex.EncodeToString(random)
 }
 
 // sshCandidates are the places ssh is looked for. A fixed list, not PATH:
@@ -256,9 +256,10 @@ func (d *Daemon) sshBinary() (string, error) {
 	if d.SSHBinary != "" {
 		return d.SSHBinary, nil
 	}
-	for _, p := range sshCandidates {
-		if fi, err := os.Stat(p); err == nil && fi.Mode().IsRegular() && fi.Mode()&0o111 != 0 {
-			return p, nil
+	for _, candidate := range sshCandidates {
+		info, err := os.Stat(candidate)
+		if err == nil && info.Mode().IsRegular() && info.Mode()&0o111 != 0 {
+			return candidate, nil
 		}
 	}
 	return "", fmt.Errorf("ssh not found in %s", strings.Join(sshCandidates, ", "))
@@ -266,18 +267,18 @@ func (d *Daemon) sshBinary() (string, error) {
 
 // cancelWhenPeerExits stops the remote command when the calling process goes
 // away (Ctrl-C), even if its output is a terminal that never reports errors.
-func cancelWhenPeerExits(ctx context.Context, c net.Conn, cancel func()) {
-	pid := peerPID(c)
+func cancelWhenPeerExits(ctx context.Context, conn net.Conn, cancel func()) {
+	pid := peerPID(conn)
 	if pid <= 0 {
 		return
 	}
-	t := time.NewTicker(500 * time.Millisecond)
-	defer t.Stop()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-ticker.C:
 			if syscall.Kill(pid, 0) == syscall.ESRCH {
 				cancel()
 				return
@@ -291,43 +292,44 @@ func cancelWhenPeerExits(ctx context.Context, c net.Conn, cancel func()) {
 // files) is held until then, at most 64 KiB.
 type readyWriter struct {
 	mu    sync.Mutex
-	w     io.Writer
-	line  []byte
-	buf   []byte
+	out   io.Writer
+	line  []byte // the ready line, newline included
+	held  []byte // output seen before the ready line
 	seen  bool
 	ready chan struct{}
 }
 
-func newReadyWriter(w io.Writer, ready string) *readyWriter {
-	return &readyWriter{w: w, line: []byte(ready + "\n"), ready: make(chan struct{})}
+func newReadyWriter(out io.Writer, ready string) *readyWriter {
+	return &readyWriter{out: out, line: []byte(ready + "\n"), ready: make(chan struct{})}
 }
 
 func (r *readyWriter) Write(p []byte) (int, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.seen {
-		_, err := r.w.Write(p)
+		_, err := r.out.Write(p)
 		return len(p), err
 	}
-	r.buf = append(r.buf, p...)
-	if i := bytes.Index(r.buf, r.line); i >= 0 {
+	r.held = append(r.held, p...)
+	if i := bytes.Index(r.held, r.line); i >= 0 {
 		r.seen = true
 		close(r.ready)
-		rest := append(r.buf[:i:i], r.buf[i+len(r.line):]...)
-		r.buf = nil
+		rest := append(r.held[:i:i], r.held[i+len(r.line):]...)
+		r.held = nil
 		if len(rest) > 0 {
-			if _, err := r.w.Write(rest); err != nil {
+			if _, err := r.out.Write(rest); err != nil {
 				return 0, err
 			}
 		}
 		return len(p), nil
 	}
-	if keep := len(r.line) - 1; len(r.buf) > 64<<10+keep {
-		n := len(r.buf) - keep
-		if _, err := r.w.Write(r.buf[:n]); err != nil {
+	// keep only a possible partial ready line once more than 64 KiB is held
+	if keep := len(r.line) - 1; len(r.held) > 64<<10+keep {
+		flush := len(r.held) - keep
+		if _, err := r.out.Write(r.held[:flush]); err != nil {
 			return 0, err
 		}
-		r.buf = append(r.buf[:0], r.buf[n:]...)
+		r.held = append(r.held[:0], r.held[flush:]...)
 	}
 	return len(p), nil
 }
@@ -336,9 +338,9 @@ func (r *readyWriter) Write(p []byte) (int, error) {
 func (r *readyWriter) Close() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if len(r.buf) > 0 {
-		r.w.Write(r.buf)
-		r.buf = nil
+	if len(r.held) > 0 {
+		r.out.Write(r.held)
+		r.held = nil
 	}
 	return nil
 }
@@ -346,48 +348,48 @@ func (r *readyWriter) Close() error {
 // Sudo asks the running daemon to run args as root on host, with this
 // process's stdin, stdout and stderr. It returns the remote exit code.
 func Sudo(agentSock, host string, args []string, stdin io.Reader, stdout, stderr *os.File) (int, error) {
-	c, err := net.DialTimeout("unix", CtlPath(agentSock), 2*time.Second)
+	conn, err := net.DialTimeout("unix", CtlPath(agentSock), 2*time.Second)
 	if err != nil {
 		return -1, fmt.Errorf("daemon not running (%v)", err)
 	}
-	defer c.Close()
-	uc, ok := c.(*net.UnixConn)
+	defer conn.Close()
+	unixConn, ok := conn.(*net.UnixConn)
 	if !ok {
 		return -1, errors.New("control socket is not a unix socket")
 	}
-	b, err := json.Marshal(ctlReq{Cmd: "sudo", Host: host, Args: args})
+	request, err := json.Marshal(ctlReq{Cmd: "sudo", Host: host, Args: args})
 	if err != nil {
 		return -1, err
 	}
 	rights := syscall.UnixRights(int(stdout.Fd()), int(stderr.Fd()))
 	// no newline after the JSON: everything that follows it is stdin
-	if _, _, err := uc.WriteMsgUnix(b, rights, nil); err != nil {
+	if _, _, err := unixConn.WriteMsgUnix(request, rights, nil); err != nil {
 		return -1, err
 	}
 	go func() {
-		io.Copy(uc, stdin)
-		uc.CloseWrite()
+		io.Copy(unixConn, stdin)
+		unixConn.CloseWrite()
 	}()
-	var r CtlResp
-	if err := json.NewDecoder(uc).Decode(&r); err != nil {
+	var resp CtlResp
+	if err := json.NewDecoder(unixConn).Decode(&resp); err != nil {
 		return -1, fmt.Errorf("daemon: %v", err)
 	}
-	if !r.OK {
-		return -1, errors.New(r.Error)
+	if !resp.OK {
+		return -1, errors.New(resp.Error)
 	}
-	return r.Exit, nil
+	return resp.Exit, nil
 }
 
 // readCtlReq reads a control request plus any file descriptors sent with it.
 // The returned reader yields what the client sent after the request.
-func readCtlReq(c net.Conn) (ctlReq, []*os.File, io.Reader, error) {
+func readCtlReq(conn net.Conn) (ctlReq, []*os.File, io.Reader, error) {
 	var req ctlReq
 	var files []*os.File
 	var first []byte
-	if uc, ok := c.(*net.UnixConn); ok {
+	if unixConn, ok := conn.(*net.UnixConn); ok {
 		buf := make([]byte, 64<<10)
 		oob := make([]byte, syscall.CmsgSpace(4*4))
-		n, oobn, _, _, err := uc.ReadMsgUnix(buf, oob)
+		n, oobn, _, _, err := unixConn.ReadMsgUnix(buf, oob)
 		if err != nil {
 			return req, nil, nil, err
 		}
@@ -404,16 +406,16 @@ func readCtlReq(c net.Conn) (ctlReq, []*os.File, io.Reader, error) {
 			}
 		}
 	}
-	dec := json.NewDecoder(io.MultiReader(bytes.NewReader(first), c))
+	dec := json.NewDecoder(io.MultiReader(bytes.NewReader(first), conn))
 	if err := dec.Decode(&req); err != nil {
 		closeFiles(files)
 		return req, nil, nil, err
 	}
-	return req, files, io.MultiReader(dec.Buffered(), c), nil
+	return req, files, io.MultiReader(dec.Buffered(), conn), nil
 }
 
-func closeFiles(fs []*os.File) {
-	for _, f := range fs {
-		f.Close()
+func closeFiles(files []*os.File) {
+	for _, file := range files {
+		file.Close()
 	}
 }

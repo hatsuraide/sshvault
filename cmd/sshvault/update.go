@@ -22,8 +22,8 @@ const (
 
 // runUpdate is `sshvault update [--check]`.
 func runUpdate(args []string) error {
-	f := parseFlags(args, "check")
-	if len(f.pos) != 0 {
+	opts := parseFlags(args, "check")
+	if len(opts.args) != 0 {
 		return usageErr("update")
 	}
 	if !update.Released(version) {
@@ -31,7 +31,7 @@ func runUpdate(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	r, newer, err := update.Check(ctx, version)
+	release, newer, err := update.Check(ctx, version)
 	if err != nil {
 		return err
 	}
@@ -39,16 +39,16 @@ func runUpdate(args []string) error {
 		fmt.Printf("sshvault %s is up to date\n", version)
 		return nil
 	}
-	if f.on["check"] {
-		fmt.Printf("sshvault %s is available (you have %s). Install it with: sshvault update\n", r.Version, version)
+	if opts.set["check"] {
+		fmt.Printf("sshvault %s is available (you have %s). Install it with: sshvault update\n", release.Version, version)
 		return nil
 	}
-	res, err := app.InstallUpdate(ctx, r, version)
+	result, err := app.InstallUpdate(ctx, release, version)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("updated %s to %s\n", res.Exe, r.Version)
-	if res.Restarted {
+	fmt.Printf("updated %s to %s\n", result.Exe, release.Version)
+	if result.Restarted {
 		fmt.Println("restarted the daemon")
 		if cfg, _ := settings.Load(); !app.CanAutoUnlock(cfg) {
 			fmt.Println("it is locked now: sshvault unlock")
@@ -108,7 +108,7 @@ func autoUpdateOnce(d *agent.Daemon, cfg settings.Settings, lastErr string) (str
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	r, newer, err := update.Check(ctx, version)
+	release, newer, err := update.Check(ctx, version)
 	if err != nil {
 		return fail(err)
 	}
@@ -118,11 +118,11 @@ func autoUpdateOnce(d *agent.Daemon, cfg settings.Settings, lastErr string) (str
 		return "", ""
 	}
 	if !cfg.AutoUpdate {
-		if d.UpdateAvailable() != r.Version {
-			log.Printf("update: %s is available (sshvault update)", r.Version)
+		if d.UpdateAvailable() != release.Version {
+			log.Printf("update: %s is available (sshvault update)", release.Version)
 		}
-		d.SetUpdateAvailable(r.Version)
-		d.SetUpdateNote(r.Version + " available")
+		d.SetUpdateAvailable(release.Version)
+		d.SetUpdateNote(release.Version + " available")
 		return "", ""
 	}
 	d.SetUpdateAvailable("")
@@ -130,10 +130,10 @@ func autoUpdateOnce(d *agent.Daemon, cfg settings.Settings, lastErr string) (str
 	if err != nil {
 		return fail(err)
 	}
-	if err := update.Apply(ctx, r, exe, version); err != nil {
+	if err := update.Apply(ctx, release, exe, version); err != nil {
 		return fail(err)
 	}
-	log.Printf("update: installed %s", r.Version)
-	d.SetUpdateNote(r.Version + " installed, restarting")
-	return r.Version, ""
+	log.Printf("update: installed %s", release.Version)
+	d.SetUpdateNote(release.Version + " installed, restarting")
+	return release.Version, ""
 }

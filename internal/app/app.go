@@ -16,26 +16,26 @@ import (
 )
 
 // WriteSSHConfig regenerates the ssh config and public key files.
-func WriteSSHConfig(s *vault.Store, cfg settings.Settings) error {
-	return sshconfig.Write(s.Doc, cfg.SSHConfigPath, settings.PubDir())
+func WriteSSHConfig(store *vault.Store, cfg settings.Settings) error {
+	return sshconfig.Write(store.Doc, cfg.SSHConfigPath, settings.PubDir())
 }
 
 // Commit saves the vault and regenerates the ssh config.
-func Commit(s *vault.Store, cfg settings.Settings) error {
-	if err := s.Save(); err != nil {
+func Commit(store *vault.Store, cfg settings.Settings) error {
+	if err := store.Save(); err != nil {
 		return err
 	}
-	return WriteSSHConfig(s, cfg)
+	return WriteSSHConfig(store, cfg)
 }
 
 // StoredPassphrase returns the vault passphrase from env or the keyring ("" if none).
 func StoredPassphrase(cfg settings.Settings) string {
-	if v, ok := os.LookupEnv("SSHVAULT_PASSPHRASE"); ok {
-		return v
+	if passphrase, ok := os.LookupEnv("SSHVAULT_PASSPHRASE"); ok {
+		return passphrase
 	}
 	if cfg.KeyringUnlock {
-		if v, err := keyring.Get(cfg.VaultPath); err == nil {
-			return v
+		if passphrase, err := keyring.Get(cfg.VaultPath); err == nil {
+			return passphrase
 		}
 	}
 	return ""
@@ -43,100 +43,100 @@ func StoredPassphrase(cfg settings.Settings) string {
 
 // Unlock caches the passphrase in the keyring (if enabled) and unlocks a
 // running daemon. It returns warnings, never an error: the vault is already open.
-func Unlock(cfg settings.Settings, pass string) (warnings []string, keys int, daemon bool) {
+func Unlock(cfg settings.Settings, passphrase string) (warnings []string, keys int, daemon bool) {
 	if cfg.KeyringUnlock {
-		if err := keyring.Set(cfg.VaultPath, pass); err != nil {
+		if err := keyring.Set(cfg.VaultPath, passphrase); err != nil {
 			warnings = append(warnings, "could not cache passphrase in keyring: "+err.Error())
 		}
 	}
-	if r, err := agent.Ctl(cfg.Agent.Socket, "unlock", pass); err == nil {
-		return warnings, r.Keys, true
+	if resp, err := agent.Ctl(cfg.Agent.Socket, "unlock", passphrase); err == nil {
+		return warnings, resp.Keys, true
 	}
 	return warnings, 0, false
 }
 
-func TermixAccount(t settings.Termix) string {
-	return strings.TrimRight(t.URL, "/") + "|" + t.Username
+func TermixAccount(termixCfg settings.Termix) string {
+	return strings.TrimRight(termixCfg.URL, "/") + "|" + termixCfg.Username
 }
 
 // TermixSecret returns (password, apiKey) from env or the keyring.
-func TermixSecret(t settings.Termix) (string, string) {
-	if v := os.Getenv("SSHVAULT_TERMIX_APIKEY"); v != "" {
-		return "", v
+func TermixSecret(termixCfg settings.Termix) (string, string) {
+	if apiKey := os.Getenv("SSHVAULT_TERMIX_APIKEY"); apiKey != "" {
+		return "", apiKey
 	}
-	if v, ok := os.LookupEnv("SSHVAULT_TERMIX_PASSWORD"); ok {
-		return v, ""
+	if password, ok := os.LookupEnv("SSHVAULT_TERMIX_PASSWORD"); ok {
+		return password, ""
 	}
-	v, err := keyring.TermixGet(TermixAccount(t))
+	secret, err := keyring.TermixGet(TermixAccount(termixCfg))
 	if err != nil {
 		return "", ""
 	}
-	if strings.HasPrefix(v, "tmx_") {
-		return "", v
+	if strings.HasPrefix(secret, "tmx_") {
+		return "", secret
 	}
-	return v, ""
+	return secret, ""
 }
 
 // TermixConnect logs in with the stored secret. totp may be nil (unattended).
-func TermixConnect(t settings.Termix, totp func() (string, error)) (*termix.Client, error) {
-	if t.URL == "" {
+func TermixConnect(termixCfg settings.Termix, totp func() (string, error)) (*termix.Client, error) {
+	if termixCfg.URL == "" {
 		return nil, fmt.Errorf("termix is not configured (run: sshvault termix setup --url URL --user NAME)")
 	}
-	if err := CheckURL(t); err != nil {
+	if err := CheckURL(termixCfg); err != nil {
 		return nil, err
 	}
-	pw, key := TermixSecret(t)
-	if pw == "" && key == "" {
+	password, apiKey := TermixSecret(termixCfg)
+	if password == "" && apiKey == "" {
 		return nil, fmt.Errorf("no Termix password in keyring (run: sshvault termix setup)")
 	}
-	return termix.Connect(t.URL, t.Username, pw, key, totp)
+	return termix.Connect(termixCfg.URL, termixCfg.Username, password, apiKey, totp)
 }
 
 // SaveTermixSecret verifies the login and stores the secret in the keyring.
-func SaveTermixSecret(t settings.Termix, secret string, totp func() (string, error)) error {
-	if err := CheckURL(t); err != nil {
+func SaveTermixSecret(termixCfg settings.Termix, secret string, totp func() (string, error)) error {
+	if err := CheckURL(termixCfg); err != nil {
 		return err
 	}
-	pw, key := secret, ""
+	password, apiKey := secret, ""
 	if strings.HasPrefix(secret, "tmx_") {
-		pw, key = "", secret
+		password, apiKey = "", secret
 	}
-	if _, err := termix.Connect(t.URL, t.Username, pw, key, totp); err != nil {
+	if _, err := termix.Connect(termixCfg.URL, termixCfg.Username, password, apiKey, totp); err != nil {
 		return fmt.Errorf("login failed: %w", err)
 	}
-	if err := keyring.TermixSet(TermixAccount(t), secret); err != nil {
+	if err := keyring.TermixSet(TermixAccount(termixCfg), secret); err != nil {
 		return fmt.Errorf("could not store the secret in the keyring: %w", err)
 	}
 	return nil
 }
 
-// RunSync performs one Termix sync. It works on a deep copy of st (so callers
-// that share st with other goroutines never race with it), merges in whatever
-// is on disk, and saves the result if anything changed. The returned store is
-// the one to use afterwards (nil on error).
-// o.Direction "" means the configured one; o.Account is filled in here.
-func RunSync(st *vault.Store, cfg settings.Settings, o termix.Options, totp func() (string, error)) (*termix.Result, *vault.Store, error) {
+// RunSync performs one Termix sync. It works on a deep copy of store (so
+// callers that share store with other goroutines never race with it), merges
+// in whatever is on disk, and saves the result if anything changed. The
+// returned store is the one to use afterwards (nil on error).
+// opts.Direction "" means the configured one; opts.Account is filled in here.
+func RunSync(store *vault.Store, cfg settings.Settings, opts termix.Options, totp func() (string, error)) (*termix.Result, *vault.Store, error) {
 	if !cfg.Termix.Enabled {
 		return nil, nil, fmt.Errorf("termix sync is disabled")
 	}
-	c, err := TermixConnect(cfg.Termix, totp)
+	client, err := TermixConnect(cfg.Termix, totp)
 	if err != nil {
 		return nil, nil, err
 	}
-	if o.Direction == "" {
-		o.Direction = cfg.Termix.Direction
+	if opts.Direction == "" {
+		opts.Direction = cfg.Termix.Direction
 	}
-	o.Account = TermixAccount(cfg.Termix)
-	work := &vault.Store{Path: st.Path, Passphrase: st.Passphrase, Doc: st.Doc.Clone()}
+	opts.Account = TermixAccount(cfg.Termix)
+	work := &vault.Store{Path: store.Path, Passphrase: store.Passphrase, Doc: store.Doc.Clone()}
 	if err := work.Refresh(); err != nil { // start from the newest on-disk state
 		return nil, nil, err
 	}
-	res, err := termix.Sync(work.Doc, c, o)
+	res, err := termix.Sync(work.Doc, client, opts)
 	if err != nil {
 		return nil, nil, err
 	}
-	if o.DryRun {
-		return res, st, nil // nothing was applied
+	if opts.DryRun {
+		return res, store, nil // nothing was applied
 	}
 	if res.Changed {
 		if err := work.Save(); err != nil {
@@ -152,8 +152,8 @@ func RunSync(st *vault.Store, cfg settings.Settings, o termix.Options, totp func
 // CheckURL refuses a plain http Termix URL to another machine unless the
 // setting allows it: the login secret and every synced key would travel
 // unencrypted.
-func CheckURL(t settings.Termix) error {
-	if InsecureURL(t.URL) && !t.AllowHTTP {
+func CheckURL(termixCfg settings.Termix) error {
+	if InsecureURL(termixCfg.URL) && !termixCfg.AllowHTTP {
 		return fmt.Errorf("the Termix URL uses plain http, which sends your login and keys unencrypted; use https (or set termix.allowHttp in the settings)")
 	}
 	return nil
@@ -162,10 +162,10 @@ func CheckURL(t settings.Termix) error {
 // InsecureURL reports whether the Termix URL sends the password over plain
 // http to a non-local host.
 func InsecureURL(raw string) bool {
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "http" {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "http" {
 		return false
 	}
-	h := u.Hostname()
-	return h != "localhost" && h != "::1" && !strings.HasPrefix(h, "127.")
+	host := parsed.Hostname()
+	return host != "localhost" && host != "::1" && !strings.HasPrefix(host, "127.")
 }

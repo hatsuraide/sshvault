@@ -12,14 +12,14 @@ import (
 const testPub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDRW/RmQHT7veNFbGy9MJ1yGrXB2qThJOGZmVLed91om test"
 
 func TestRenderAndWrite(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "my key", CredType: vault.CredKey, PublicKey: testPub, Username: "root"})
-	d.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
-	d.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: "c1", JumpHost: "j"})
-	d.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan-env", Patterns: []string{"*.lan", "10.3.0.*"}, CredentialID: "c1"})
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "my key", CredType: vault.CredKey, PublicKey: testPub, Username: "root"})
+	doc.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
+	doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: "c1", JumpHost: "j"})
+	doc.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan-env", Patterns: []string{"*.lan", "10.3.0.*"}, CredentialID: "c1"})
 	dir := t.TempDir()
 	out := filepath.Join(dir, "cfg", "sshvault.conf")
-	if err := Write(d, out, filepath.Join(dir, "pub")); err != nil {
+	if err := Write(doc, out, filepath.Join(dir, "pub")); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(out)
@@ -38,7 +38,7 @@ func TestRenderAndWrite(t *testing.T) {
 	}
 	// stale pub files are removed
 	os.WriteFile(filepath.Join(dir, "pub", "stale.pub"), []byte("x"), 0o644)
-	Write(d, out, filepath.Join(dir, "pub"))
+	Write(doc, out, filepath.Join(dir, "pub"))
 	if _, err := os.Stat(filepath.Join(dir, "pub", "stale.pub")); !os.IsNotExist(err) {
 		t.Error("stale pub not removed")
 	}
@@ -47,16 +47,16 @@ func TestRenderAndWrite(t *testing.T) {
 // Hostile values (as a Termix server or a shared host could supply) must never
 // reach the config as directives.
 func TestRenderRejectsInjection(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "../../evil", CredType: vault.CredKey, PublicKey: testPub})
-	d.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "pwn\nMatch exec \"touch /tmp/x\"", Hostname: "10.0.0.1\nProxyCommand sh -c id", CredentialID: "c1"})
-	d.Put(&vault.Entry{ID: "h2", Kind: vault.KindHost, Name: "u", Hostname: "ok.example.com", User: "root\nLocalCommand id"})
-	d.Put(&vault.Entry{ID: "h3", Kind: vault.KindHost, Name: "p", Hostname: "p.example.com", Patterns: []string{"*.lan\nMatch all", "ok.lan", "a b"}})
-	d.Put(&vault.Entry{ID: "h4", Kind: vault.KindHost, Name: "dash", Hostname: "-oProxyCommand=id"})
-	d.Put(&vault.Entry{ID: "h5", Kind: vault.KindHost, Name: "pct", Hostname: "%h.example.com"})
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "../../evil", CredType: vault.CredKey, PublicKey: testPub})
+	doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "pwn\nMatch exec \"touch /tmp/x\"", Hostname: "10.0.0.1\nProxyCommand sh -c id", CredentialID: "c1"})
+	doc.Put(&vault.Entry{ID: "h2", Kind: vault.KindHost, Name: "u", Hostname: "ok.example.com", User: "root\nLocalCommand id"})
+	doc.Put(&vault.Entry{ID: "h3", Kind: vault.KindHost, Name: "p", Hostname: "p.example.com", Patterns: []string{"*.lan\nMatch all", "ok.lan", "a b"}})
+	doc.Put(&vault.Entry{ID: "h4", Kind: vault.KindHost, Name: "dash", Hostname: "-oProxyCommand=id"})
+	doc.Put(&vault.Entry{ID: "h5", Kind: vault.KindHost, Name: "pct", Hostname: "%h.example.com"})
 	dir := t.TempDir()
 	out := filepath.Join(dir, "sshvault.conf")
-	if err := Write(d, out, filepath.Join(dir, "pub")); err != nil {
+	if err := Write(doc, out, filepath.Join(dir, "pub")); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(out)
@@ -82,29 +82,29 @@ func TestRenderRejectsInjection(t *testing.T) {
 }
 
 func TestAliasCollisionsAndJumpLoops(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "a b", Hostname: "1.1.1.1", JumpHost: "b"})
-	d.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "a-b", Hostname: "2.2.2.2", JumpHost: "a"})
-	d.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "self", Hostname: "3.3.3.3", JumpHost: "s"})
-	s := Render(d, func(*vault.Entry) string { return "x" })
-	if strings.Contains(s, "ProxyJump") {
-		t.Errorf("loop must not render ProxyJump:\n%s", s)
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "a b", Hostname: "1.1.1.1", JumpHost: "b"})
+	doc.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "a-b", Hostname: "2.2.2.2", JumpHost: "a"})
+	doc.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "self", Hostname: "3.3.3.3", JumpHost: "s"})
+	out := Render(doc, func(*vault.Entry) string { return "x" })
+	if strings.Contains(out, "ProxyJump") {
+		t.Errorf("loop must not render ProxyJump:\n%s", out)
 	}
-	if !strings.Contains(s, "Host a-b 1.1.1.1\n") || !strings.Contains(s, "Host a-b-2 2.2.2.2\n") {
-		t.Errorf("alias collision not resolved:\n%s", s)
+	if !strings.Contains(out, "Host a-b 1.1.1.1\n") || !strings.Contains(out, "Host a-b-2 2.2.2.2\n") {
+		t.Errorf("alias collision not resolved:\n%s", out)
 	}
 }
 
 func TestHostNameIsAPattern(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "t", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Patterns: []string{"tina"}})
-	d.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "same", Hostname: "same"})
-	d.Put(&vault.Entry{ID: "d1", Kind: vault.KindHost, Name: "dup1", Hostname: "10.0.0.9"})
-	d.Put(&vault.Entry{ID: "d2", Kind: vault.KindHost, Name: "dup2", Hostname: "10.0.0.9", User: "other"})
-	d.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "pat", Hostname: "x.lan", Patterns: []string{"10.0.0.7"}})
-	d.Put(&vault.Entry{ID: "q", Kind: vault.KindHost, Name: "q", Hostname: "10.0.0.7"})
-	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "alias-clash", Hostname: "pat"})
-	s := Render(d, func(*vault.Entry) string { return "x" })
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "t", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Patterns: []string{"tina"}})
+	doc.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "same", Hostname: "same"})
+	doc.Put(&vault.Entry{ID: "d1", Kind: vault.KindHost, Name: "dup1", Hostname: "10.0.0.9"})
+	doc.Put(&vault.Entry{ID: "d2", Kind: vault.KindHost, Name: "dup2", Hostname: "10.0.0.9", User: "other"})
+	doc.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "pat", Hostname: "x.lan", Patterns: []string{"10.0.0.7"}})
+	doc.Put(&vault.Entry{ID: "q", Kind: vault.KindHost, Name: "q", Hostname: "10.0.0.7"})
+	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "alias-clash", Hostname: "pat"})
+	out := Render(doc, func(*vault.Entry) string { return "x" })
 	for _, want := range []string{
 		"Host TINASHA tinasha.lan tina\n",
 		"Host same\n",
@@ -113,8 +113,8 @@ func TestHostNameIsAPattern(t *testing.T) {
 		"Host alias-clash\n", // already another host's alias
 		"Host pat x.lan 10.0.0.7\n",
 	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("missing %q in:\n%s", want, s)
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
 }
@@ -122,13 +122,13 @@ func TestHostNameIsAPattern(t *testing.T) {
 // A pattern on one host must not capture another host's name or address,
 // and aliases differing only in case are different in ssh's eyes.
 func TestPatternsDoNotCaptureOtherHosts(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "g", Kind: vault.KindHost, Name: "aaa-gw", Hostname: "10.0.0.1", Patterns: []string{"prod-*", "gw.lan", "10.0.0.*", "!x"}})
-	d.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "prod-db", Hostname: "10.0.0.2"})
-	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "web", Hostname: "1.1.1.1"})
-	d.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "WEB", Hostname: "1.1.1.2"})
-	d.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan", Patterns: []string{"*.lan"}})
-	s := Render(d, func(*vault.Entry) string { return "x" })
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "g", Kind: vault.KindHost, Name: "aaa-gw", Hostname: "10.0.0.1", Patterns: []string{"prod-*", "gw.lan", "10.0.0.*", "!x"}})
+	doc.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "prod-db", Hostname: "10.0.0.2"})
+	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "web", Hostname: "1.1.1.1"})
+	doc.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "WEB", Hostname: "1.1.1.2"})
+	doc.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan", Patterns: []string{"*.lan"}})
+	out := Render(doc, func(*vault.Entry) string { return "x" })
 	for _, want := range []string{
 		"Host aaa-gw 10.0.0.1 gw.lan !x\n",
 		`# pattern "prod-*" left out: it also matches host prod-db`,
@@ -136,26 +136,26 @@ func TestPatternsDoNotCaptureOtherHosts(t *testing.T) {
 		"Host prod-db 10.0.0.2\n",
 		"Host *.lan\n",
 	} {
-		if !strings.Contains(s, want) {
-			t.Errorf("missing %q in:\n%s", want, s)
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
 		}
 	}
-	if !(strings.Contains(s, "Host web 1.1.1.1\n") && strings.Contains(s, "Host WEB-2 1.1.1.2\n")) &&
-		!(strings.Contains(s, "Host WEB 1.1.1.2\n") && strings.Contains(s, "Host web-2 1.1.1.1\n")) {
-		t.Errorf("case-only alias clash not resolved:\n%s", s)
+	if !(strings.Contains(out, "Host web 1.1.1.1\n") && strings.Contains(out, "Host WEB-2 1.1.1.2\n")) &&
+		!(strings.Contains(out, "Host WEB 1.1.1.2\n") && strings.Contains(out, "Host web-2 1.1.1.1\n")) {
+		t.Errorf("case-only alias clash not resolved:\n%s", out)
 	}
-	if strings.Contains(s, "gw 10.0.0.1 prod-*") {
-		t.Errorf("overlapping pattern kept:\n%s", s)
+	if strings.Contains(out, "gw 10.0.0.1 prod-*") {
+		t.Errorf("overlapping pattern kept:\n%s", out)
 	}
 }
 
 func TestGlobMatch(t *testing.T) {
-	for _, c := range []struct {
-		p, s string
-		ok   bool
+	for _, tc := range []struct {
+		pattern, name string
+		ok            bool
 	}{{"*", "x", true}, {"prod-*", "PROD-db", true}, {"10.0.0.?", "10.0.0.1", true}, {"10.0.0.?", "10.0.0.12", false}, {"a*b*c", "aXbYc", true}, {"a*b", "ab c", false}} {
-		if globMatch(c.p, c.s) != c.ok {
-			t.Errorf("globMatch(%q, %q) != %v", c.p, c.s, c.ok)
+		if globMatch(tc.pattern, tc.name) != tc.ok {
+			t.Errorf("globMatch(%q, %q) != %v", tc.pattern, tc.name, tc.ok)
 		}
 	}
 }

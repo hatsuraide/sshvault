@@ -23,7 +23,7 @@ func TestUpdateFromStatusTab(t *testing.T) {
 	}
 	m, _ := unlocked(t)
 	m.tab = tabStatus
-	m = send(m, statusMsg{r: &agent.CtlResp{OK: true, Version: "0.1.15"}})
+	m = send(m, statusMsg{resp: &agent.CtlResp{OK: true, Version: "0.1.15"}})
 	if strings.Contains(m.footer(), "U update") {
 		t.Fatal("update offered without a newer release")
 	}
@@ -31,7 +31,7 @@ func TestUpdateFromStatusTab(t *testing.T) {
 	if calls != 0 {
 		t.Fatal("U installed without an available release")
 	}
-	m = send(m, statusMsg{r: &agent.CtlResp{OK: true, Version: "0.1.15", Available: "0.1.16"}})
+	m = send(m, statusMsg{resp: &agent.CtlResp{OK: true, Version: "0.1.15", Available: "0.1.16"}})
 	if !strings.Contains(m.footer(), "U update to 0.1.16") || !strings.Contains(m.viewStatus(), "0.1.16 available") {
 		t.Fatalf("not offered: %q", m.footer())
 	}

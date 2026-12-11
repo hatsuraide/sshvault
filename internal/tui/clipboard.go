@@ -15,24 +15,24 @@ import (
 	"github.com/hatsuraide/sshvault/internal/vault"
 )
 
-// clipboardWrite puts s on the clipboard ("" clears it). It uses wl-copy,
+// clipboardWrite puts text on the clipboard ("" clears it). It uses wl-copy,
 // xclip or xsel when available and falls back to the terminal (OSC 52, which
 // also works over ssh). sensitive asks clipboard managers not to keep it in
 // their history (wl-copy --sensitive; KDE's password hint for xclip).
 // Replaced in tests.
-var clipboardWrite = func(s string, sensitive bool) error {
+var clipboardWrite = func(text string, sensitive bool) error {
 	run := func(name string, args ...string) (bool, error) {
-		p, err := exec.LookPath(name)
+		path, err := exec.LookPath(name)
 		if err != nil {
 			return false, nil
 		}
-		c := exec.Command(p, args...)
-		c.Stdin = strings.NewReader(s)
-		return true, c.Run()
+		cmd := exec.Command(path, args...)
+		cmd.Stdin = strings.NewReader(text)
+		return true, cmd.Run()
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
 		switch {
-		case s == "":
+		case text == "":
 			if ok, err := run("wl-copy", "--clear"); ok {
 				return err
 			}
@@ -57,8 +57,8 @@ var clipboardWrite = func(s string, sensitive bool) error {
 			return err
 		}
 	}
-	seq := osc52.New(s)
-	if s == "" {
+	seq := osc52.New(text)
+	if text == "" {
 		seq = osc52.Clear()
 	}
 	if os.Getenv("TMUX") != "" {
@@ -72,42 +72,42 @@ var clipboardWrite = func(s string, sensitive bool) error {
 // read (terminal clipboard only). Replaced in tests.
 var clipboardRead = func() (string, bool) {
 	run := func(name string, args ...string) (string, bool) {
-		p, err := exec.LookPath(name)
+		path, err := exec.LookPath(name)
 		if err != nil {
 			return "", false
 		}
-		out, err := exec.Command(p, args...).Output()
+		out, err := exec.Command(path, args...).Output()
 		if err != nil {
 			return "", true // empty or not text: certainly not our secret
 		}
 		return string(out), true
 	}
 	if os.Getenv("WAYLAND_DISPLAY") != "" {
-		if s, ok := run("wl-paste", "--no-newline"); ok {
-			return s, true
+		if text, ok := run("wl-paste", "--no-newline"); ok {
+			return text, true
 		}
 	}
 	if os.Getenv("DISPLAY") != "" {
-		if s, ok := run("xclip", "-selection", "clipboard", "-o"); ok {
-			return s, true
+		if text, ok := run("xclip", "-selection", "clipboard", "-o"); ok {
+			return text, true
 		}
-		if s, ok := run("xsel", "--clipboard", "--output"); ok {
-			return s, true
+		if text, ok := run("xsel", "--clipboard", "--output"); ok {
+			return text, true
 		}
 	}
 	return "", false
 }
 
-func clipHash(s string) string {
-	h := sha256.Sum256([]byte(s))
-	return hex.EncodeToString(h[:])
+func clipHash(text string) string {
+	sum := sha256.Sum256([]byte(text))
+	return hex.EncodeToString(sum[:])
 }
 
 // clearIfOurs clears the clipboard if it still holds the secret with this
 // hash, so whatever the user copied since is left alone. A clipboard that
 // cannot be read is cleared anyway.
 func clearIfOurs(hash string) {
-	if cur, ok := clipboardRead(); ok && clipHash(cur) != hash {
+	if current, ok := clipboardRead(); ok && clipHash(current) != hash {
 		return
 	}
 	_ = clipboardWrite("", false)
@@ -125,11 +125,11 @@ func clearClipboardLater(hash string, at time.Time) {
 	}
 	exe, err := os.Executable()
 	if err == nil {
-		c := exec.Command(exe, ClipClearCommand)
-		c.Stdin = strings.NewReader(fmt.Sprintf("%s %d\n", hash, at.Unix()))
-		c.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-		if err = c.Start(); err == nil {
-			_ = c.Process.Release()
+		helper := exec.Command(exe, ClipClearCommand)
+		helper.Stdin = strings.NewReader(fmt.Sprintf("%s %d\n", hash, at.Unix()))
+		helper.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+		if err = helper.Start(); err == nil {
+			_ = helper.Process.Release()
 			return
 		}
 	}
@@ -147,8 +147,8 @@ func ClipClearHelper() error {
 	if _, err := fmt.Fscan(os.Stdin, &hash, &at); err != nil {
 		return err
 	}
-	if d := time.Until(time.Unix(at, 0)); d > 0 {
-		time.Sleep(min(d, clipClearAfter))
+	if remaining := time.Until(time.Unix(at, 0)); remaining > 0 {
+		time.Sleep(min(remaining, clipClearAfter))
 	}
 	clearIfOurs(hash)
 	return nil
@@ -160,42 +160,42 @@ const clipClearAfter = 30 * time.Second
 type clipClearMsg int
 
 type copyItem struct {
-	key, what, val string
-	secret         bool
+	key, what, value string
+	secret           bool
 }
 
 // copyItems lists what can be copied from an entry, with the key that copies it.
-func copyItems(e *vault.Entry) []copyItem {
+func copyItems(entry *vault.Entry) []copyItem {
 	var out []copyItem
-	add := func(k, what, v string, secret bool) {
-		if v != "" {
-			out = append(out, copyItem{k, what, v, secret})
+	add := func(key, what, value string, secret bool) {
+		if value != "" {
+			out = append(out, copyItem{key, what, value, secret})
 		}
 	}
-	if e.Kind == vault.KindHost {
-		add("s", "sudo password", e.SudoPassword, true)
+	if entry.Kind == vault.KindHost {
+		add("s", "sudo password", entry.SudoPassword, true)
 		return out
 	}
-	add("k", "private key", e.PrivateKey, true)
-	add("p", "public key", e.PublicKey, false)
-	add("s", "passphrase", e.Passphrase, true)
-	if e.CredType == vault.CredPassword {
-		add("w", "password", e.Password, true)
+	add("k", "private key", entry.PrivateKey, true)
+	add("p", "public key", entry.PublicKey, false)
+	add("s", "passphrase", entry.Passphrase, true)
+	if entry.CredType == vault.CredPassword {
+		add("w", "password", entry.Password, true)
 	}
 	return out
 }
 
-func (m model) copy(it copyItem) (tea.Model, tea.Cmd) {
+func (m model) copy(item copyItem) (tea.Model, tea.Cmd) {
 	m.copyMenu = false
-	if err := clipboardWrite(it.val, it.secret); err != nil {
+	if err := clipboardWrite(item.value, item.secret); err != nil {
 		return m.fail(err)
 	}
-	m.notice = it.what + " copied"
-	if !it.secret {
+	m.notice = item.what + " copied"
+	if !item.secret {
 		return m, nil
 	}
 	m.clipSeq++
-	m.clipHash, m.clipUntil = clipHash(it.val), time.Now().Add(clipClearAfter)
+	m.clipHash, m.clipUntil = clipHash(item.value), time.Now().Add(clipClearAfter)
 	m.notice += ", the clipboard is cleared in 30 s"
 	seq := m.clipSeq
 	return m, tea.Tick(clipClearAfter, func(time.Time) tea.Msg { return clipClearMsg(seq) })
