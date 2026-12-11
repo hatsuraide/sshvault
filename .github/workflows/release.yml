@@ -28,7 +28,8 @@ jobs:
         run: |
           go build -ldflags "-s -w -X main.version=${GITHUB_REF_NAME#v}" -o "sshvault-linux-${{ matrix.goarch }}" ./cmd/sshvault
       - name: Sign
-        # installed daemons only accept a binary with a valid signature
+        # only for sshvault 0.1.14, which requires a signature to update;
+        # newer versions ignore it (drop this step once 0.1.14 is gone)
         env:
           SSHVAULT_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
         run: go run ./tools/sign "$GITHUB_REF_NAME" "sshvault-linux-${{ matrix.goarch }}"
