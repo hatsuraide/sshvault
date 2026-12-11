@@ -36,7 +36,7 @@ func TestUpdateFromStatusTab(t *testing.T) {
 		t.Fatalf("not offered: %q", m.footer())
 	}
 	m = sendRun(m, typ("U"))
-	if calls != 1 || !strings.Contains(m.notice, "updated to 0.1.16, daemon restarted") || m.updating {
+	if calls != 1 || !strings.Contains(m.notice, "updated to 0.1.16, reopen the TUI") || m.updating {
 		t.Fatalf("after U: calls %d notice %q", calls, m.notice)
 	}
 	installUpdate = func(string) (string, bool, error) { return "", false, errors.New("boom") }

@@ -57,7 +57,7 @@ func (m model) updateDone(msg updateDoneMsg) (tea.Model, tea.Cmd) {
 	case msg.version == "":
 		m.notice = "already up to date"
 	case msg.restarted:
-		m.notice = "updated to " + msg.version + ", daemon restarted; reopen the TUI to use the new version"
+		m.notice = "updated to " + msg.version + ", reopen the TUI to use the new version"
 	default:
 		m.notice = "updated to " + msg.version + "; restart the daemon and reopen the TUI to use it"
 	}
