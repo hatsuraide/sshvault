@@ -60,6 +60,7 @@ const SudoHint = "# Run a command as root on a host: sshvault sudo <Host> -- <co
 type item struct {
 	e     *vault.Entry
 	alias string
+	addr  string // HostName repeated as a Host pattern, so `ssh <address>` matches too
 }
 
 // plan picks the hosts that are rendered: specific ones (with a HostName and a
@@ -88,7 +89,31 @@ func plan(doc *vault.Document) (specific, generic []item, skipped [][2]string) {
 			generic = append(generic, it)
 		}
 	}
+	addAddresses(specific, generic)
 	return
+}
+
+// addAddresses lets each specific host also match its HostName. An address is
+// only added when exactly one host has it and it is not already the alias or
+// a pattern of any host: two blocks matching one name would mix their options
+// (ssh takes the first value of each option from every matching block).
+func addAddresses(specific, generic []item) {
+	count := map[string]int{}
+	taken := map[string]bool{}
+	for _, it := range append(append([]item{}, specific...), generic...) {
+		count[strings.ToLower(it.e.Hostname)]++
+		taken[strings.ToLower(it.alias)] = true
+		for _, p := range it.e.Patterns {
+			taken[strings.ToLower(p)] = true
+		}
+	}
+	for i := range specific {
+		h := specific[i].e.Hostname
+		k := strings.ToLower(h)
+		if count[k] == 1 && !taken[k] && !strings.ContainsAny(h, "*?!,") {
+			specific[i].addr = h
+		}
+	}
 }
 
 // Aliases maps host IDs to the Host alias they get in the rendered config.
@@ -123,6 +148,9 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 		var pats []string
 		if it.alias != "" {
 			pats = append(pats, it.alias)
+		}
+		if it.addr != "" {
+			pats = append(pats, it.addr)
 		}
 		pats = append(pats, validPatterns(h.Patterns)...)
 		fmt.Fprintf(&b, "\nHost %s\n", strings.Join(pats, " "))
