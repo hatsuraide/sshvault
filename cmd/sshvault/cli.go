@@ -187,6 +187,11 @@ func dispatch(cmd string, args []string) error {
 				}
 				fmt.Println()
 			}
+			if r.Available != "" {
+				fmt.Printf("update:   %s available (you have %s): sshvault update\n", r.Available, version)
+			} else if r.Update != "" {
+				fmt.Printf("update:   %s\n", r.Update)
+			}
 		} else {
 			fmt.Println("daemon:   not running")
 		}

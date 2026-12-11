@@ -150,8 +150,8 @@ func TestUpdateRules(t *testing.T) {
 	if err := runUpdate(nil); err == nil || !strings.Contains(err.Error(), "development build") {
 		t.Fatalf("dev build update: %v", err)
 	}
-	if cfg, _ := settings.Load(); !cfg.AutoUpdate {
-		t.Fatal("auto-update must default to on for an existing settings.json without the key")
+	if cfg, _ := settings.Load(); cfg.AutoUpdate {
+		t.Fatal("auto-update must default to off (the daemon only reports new releases)")
 	}
 }
 

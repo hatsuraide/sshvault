@@ -72,10 +72,16 @@ type Daemon struct {
 
 	Version    string // reported in status
 	updateNote string // last auto-update result, reported in status
+	available  string // newer release found but not installed (autoUpdate off)
 }
 
 // SetUpdateNote records the outcome of the last update check for status.
 func (d *Daemon) SetUpdateNote(s string) { d.mu.Lock(); d.updateNote = s; d.mu.Unlock() }
+
+// SetUpdateAvailable records a newer release that was not installed.
+func (d *Daemon) SetUpdateAvailable(v string) { d.mu.Lock(); d.available = v; d.mu.Unlock() }
+
+func (d *Daemon) UpdateAvailable() string { d.mu.Lock(); defer d.mu.Unlock(); return d.available }
 
 func New(cfg settings.Settings) *Daemon {
 	_, err := os.Lstat(heldPath(cfg.Agent.Socket))
@@ -619,6 +625,8 @@ type CtlResp struct {
 	SyncErr  string `json:"syncError,omitempty"`
 	Version  string `json:"version,omitempty"`
 	Update   string `json:"update,omitempty"`
+	// Available is a newer release the daemon found but did not install.
+	Available string `json:"available,omitempty"`
 
 	Exit int `json:"exit,omitempty"` // sudo: the remote exit code
 }
@@ -686,7 +694,7 @@ func (d *Daemon) serveCtl(l net.Listener) {
 				resp.LastSync = d.lastSync.Format(time.RFC3339)
 			}
 			resp.SyncErr = d.lastSyncErr
-			resp.Version, resp.Update = d.Version, d.updateNote
+			resp.Version, resp.Update, resp.Available = d.Version, d.updateNote, d.available
 			d.mu.Unlock()
 			_ = json.NewEncoder(c).Encode(resp)
 		}()
