@@ -114,3 +114,52 @@ func TestApply(t *testing.T) {
 		t.Fatalf("release without checksum: %v", err)
 	}
 }
+
+// When the API refuses (rate limit), the release is found through the web
+// redirect and the fixed download URLs.
+func TestWebFallback(t *testing.T) {
+	ctx := context.Background()
+	bin := []byte("#!/bin/sh\necho 'sshvault 0.3.0'\n")
+	h := sha256.Sum256(bin)
+	built := false
+	var web *httptest.Server
+	web = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dl := "/releases/download/v0.3.0/" + AssetName()
+		switch {
+		case r.URL.Path == "/releases/latest":
+			http.Redirect(w, r, web.URL+"/releases/tag/v0.3.0", http.StatusFound)
+		case built && r.URL.Path == dl:
+			w.Write(bin)
+		case built && r.URL.Path == dl+".sha256":
+			fmt.Fprintf(w, "%s  %s\n", hex.EncodeToString(h[:]), AssetName())
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(web.Close)
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "rate limited", http.StatusForbidden)
+	}))
+	t.Cleanup(api.Close)
+	oldA, oldW := APIBase, WebBase
+	APIBase, WebBase = api.URL, web.URL
+	t.Cleanup(func() { APIBase, WebBase = oldA, oldW })
+
+	if _, ok, err := Check(ctx, "0.2.0"); ok || err != nil {
+		t.Fatalf("release still building: ok %v err %v", ok, err)
+	}
+	built = true
+	r, ok, err := Check(ctx, "0.2.0")
+	if err != nil || !ok || r.Version != "0.3.0" || r.SumURL == "" {
+		t.Fatalf("fallback: %+v %v %v", r, ok, err)
+	}
+	exe := filepath.Join(t.TempDir(), "sshvault")
+	os.WriteFile(exe, []byte("old"), 0o755)
+	if err := Apply(ctx, r, exe, "0.2.0"); err != nil {
+		t.Fatal(err)
+	}
+	web.Close()
+	if _, _, err := Check(ctx, "0.2.0"); err == nil || !strings.Contains(err.Error(), "fallback") {
+		t.Fatalf("both failing: %v", err)
+	}
+}

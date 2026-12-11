@@ -146,8 +146,9 @@ var commands = []cmdHelp{
 		opts:  [][2]string{{"--restore-agent", "re-enable the stock ssh-agent"}}},
 	{name: "update", group: "Setup", summary: "Update to the newest release",
 		usage: []string{"update [--check]"},
-		about: "The daemon also does this by itself unless autoUpdate is off in the settings.",
-		opts:  [][2]string{{"--check", "only tell whether an update is available"}}},
+		about: "The daemon checks for new releases and reports them (sshvault status, Status tab of the TUI, " +
+			"where U installs them). With autoUpdate on it installs them by itself.",
+		opts: [][2]string{{"--check", "only tell whether an update is available"}}},
 	{name: "daemon", group: "Setup", summary: "Run the daemon in the foreground",
 		usage: []string{"daemon"}},
 }

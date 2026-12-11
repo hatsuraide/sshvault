@@ -50,9 +50,9 @@ func TestSavingSettingsRestartsDaemon(t *testing.T) {
 		t.Fatalf("unchanged settings restarted the daemon: %d, %q", len(restarts), m.notice)
 	}
 	m = send(m, key(tea.KeyEnter))
-	m = setField(m, "autoUpdate", "no")
+	m = setField(m, "autoUpdate", "yes")
 	m = sendRun(m, key(tea.KeyCtrlS))
-	if len(restarts) != 1 || restarts[0].cfg.AutoUpdate || restarts[0].pass != "pw" {
+	if len(restarts) != 1 || !restarts[0].cfg.AutoUpdate || restarts[0].pass != "pw" {
 		t.Fatalf("restart: %+v", restarts)
 	}
 	if m.notice != "settings saved, daemon restarted" {

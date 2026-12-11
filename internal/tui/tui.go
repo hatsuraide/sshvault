@@ -70,6 +70,7 @@ type model struct {
 
 	status    *agent.CtlResp
 	statusErr string
+	updating  bool // an update is being installed
 
 	syncing bool
 	syncRes *termix.Result
@@ -268,7 +269,7 @@ func settingsForm(cfg settings.Settings) *form {
 		textField("socket", "Agent socket", "SSH_AUTH_SOCK", tildify(cfg.Agent.Socket)),
 		textField("pushTarget", "Push target socket", "", tildify(cfg.Agent.PushTarget)),
 		choiceField("keyring", "Unlock via keyring", "Unlocks the daemon at login", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
-		choiceField("autoUpdate", "Auto-update", "The daemon installs new releases", []string{"yes", "no"}, yesNo(cfg.AutoUpdate)),
+		choiceField("autoUpdate", "Auto-update", "The daemon installs new releases (no: it only tells you here)", []string{"yes", "no"}, yesNo(cfg.AutoUpdate)),
 		choiceField("sudoCommand", "sshvault sudo", "Runs commands as root with the stored sudo password, without showing it", []string{"yes", "no"}, yesNo(cfg.SudoCommand)),
 		textField("sshConfig", "ssh config output", "", tildify(cfg.SSHConfigPath)))
 }
@@ -309,6 +310,8 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if msg.err != nil {
 			m.status, m.statusErr = nil, msg.err.Error()
 		}
+	case updateDoneMsg:
+		return m.updateDone(msg)
 	case restartedMsg:
 		switch {
 		case msg.err != nil:
@@ -759,6 +762,8 @@ func (m model) mainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				m.err = "daemon is not running (systemctl --user start sshvault)"
 			}
 			return m, fetchStatus(m.cfg)
+		case "U":
+			return m.startUpdate()
 		case "l":
 			if _, err := agent.Ctl(m.cfg.Agent.Socket, "lock", ""); err != nil {
 				m.err = err.Error()
@@ -937,7 +942,11 @@ func (m model) footer() string {
 		}
 		return f + " · / filter · " + common
 	case tabStatus:
-		return "u unlock daemon · l lock daemon · " + common
+		f := "u unlock daemon · l lock daemon · "
+		if v := m.updateAvailable(); v != "" {
+			f += "U update to " + v + " · "
+		}
+		return f + common
 	case tabSettings:
 		return "enter edit settings · m move vault file · " + common
 	default:
@@ -983,6 +992,9 @@ func (m model) viewStatus() string {
 	}
 	if m.status != nil && m.status.Update != "" {
 		verNote = m.status.Update
+	}
+	if v := m.updateAvailable(); v != "" {
+		verNote = v + " available: press U to update"
 	}
 	row("Version", cDim.Render(ver), verNote, len(ver))
 	var card []string
@@ -1173,7 +1185,7 @@ func (m model) viewSettings() string {
 	if c.AutoUpdate {
 		row("Auto-update", cOK.Render("on"), "", 2)
 	} else {
-		row("Auto-update", cDim.Render("off"), "sshvault update", 3)
+		row("Auto-update", cDim.Render("off"), "new releases are shown on the Status tab (U installs)", 3)
 	}
 	if c.SudoCommand {
 		row("sshvault sudo", cOK.Render("on"), "sshvault sudo <host> -- <command>", 2)

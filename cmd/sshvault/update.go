@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/hatsuraide/sshvault/internal/agent"
-	"github.com/hatsuraide/sshvault/internal/install"
+	"github.com/hatsuraide/sshvault/internal/app"
 	"github.com/hatsuraide/sshvault/internal/settings"
 	"github.com/hatsuraide/sshvault/internal/update"
 )
@@ -19,14 +19,6 @@ const (
 	updateInterval   = 6 * time.Hour
 	updateRetry      = 30 * time.Second // while a restart is pending
 )
-
-// updateTarget is the binary to replace: the installed one if there is one.
-func updateTarget() (string, error) {
-	if _, err := os.Stat(install.BinPath()); err == nil {
-		return install.BinPath(), nil
-	}
-	return os.Executable()
-}
 
 // runUpdate is `sshvault update [--check]`.
 func runUpdate(args []string) error {
@@ -51,29 +43,18 @@ func runUpdate(args []string) error {
 		fmt.Printf("sshvault %s is available (you have %s). Install it with: sshvault update\n", r.Version, version)
 		return nil
 	}
-	exe, err := updateTarget()
+	res, err := app.InstallUpdate(ctx, r, version)
 	if err != nil {
 		return err
 	}
-	if err := update.Apply(ctx, r, exe, version); err != nil {
-		return err
-	}
-	fmt.Printf("updated %s to %s\n", exe, r.Version)
-	if exe == install.BinPath() && exec.Command("systemctl", "--user", "is-active", "--quiet", "sshvault").Run() == nil {
-		if err := exec.Command("systemctl", "--user", "restart", "sshvault").Run(); err != nil {
-			return fmt.Errorf("restarting the daemon: %w", err)
-		}
+	fmt.Printf("updated %s to %s\n", res.Exe, r.Version)
+	if res.Restarted {
 		fmt.Println("restarted the daemon")
-		if cfg, _ := settings.Load(); !canAutoUnlock(cfg) {
+		if cfg, _ := settings.Load(); !app.CanAutoUnlock(cfg) {
 			fmt.Println("it is locked now: sshvault unlock")
 		}
 	}
 	return nil
-}
-
-func canAutoUnlock(cfg settings.Settings) bool {
-	_, env := os.LookupEnv("SSHVAULT_PASSPHRASE")
-	return env || cfg.KeyringUnlock
 }
 
 // restartAllowed: restarting must never leave a working agent locked, so an
@@ -81,8 +62,9 @@ func canAutoUnlock(cfg settings.Settings) bool {
 func restartAllowed(locked, autoUnlock bool) bool { return locked || autoUnlock }
 
 // autoUpdateLoop runs in the daemon: it checks for a new release shortly
-// after start and then every few hours, installs it when autoUpdate is on and
-// restarts the service onto the new binary.
+// after start and then every few hours. With autoUpdate on it installs it and
+// restarts the service onto the new binary; otherwise it only reports it (in
+// status, shown by the TUI, which can install it).
 func autoUpdateLoop(d *agent.Daemon) {
 	if !update.Released(version) {
 		return // development build
@@ -101,7 +83,7 @@ func autoUpdateLoop(d *agent.Daemon) {
 			case os.Getenv("INVOCATION_ID") == "": // not started by systemd
 				d.SetUpdateNote(pending + " installed, restart the daemon to use it")
 				wait = updateInterval
-			case !restartAllowed(d.Locked(), canAutoUnlock(cfg)):
+			case !restartAllowed(d.Locked(), app.CanAutoUnlock(cfg)):
 				d.SetUpdateNote(pending + " installed, restarts once the daemon is locked")
 			default:
 				log.Printf("update: restarting onto %s", pending)
@@ -117,15 +99,11 @@ func autoUpdateLoop(d *agent.Daemon) {
 // autoUpdateOnce checks and installs; it returns the installed version ("" if
 // nothing was installed) and the error text, logged only when it changes.
 func autoUpdateOnce(d *agent.Daemon, cfg settings.Settings, lastErr string) (string, string) {
-	if !cfg.AutoUpdate {
-		d.SetUpdateNote("")
-		return "", ""
-	}
 	fail := func(err error) (string, string) {
 		if err.Error() != lastErr {
 			log.Printf("update: %v", err)
 		}
-		d.SetUpdateNote("update failed: " + err.Error())
+		d.SetUpdateNote("update check failed: " + err.Error())
 		return "", err.Error()
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -136,9 +114,19 @@ func autoUpdateOnce(d *agent.Daemon, cfg settings.Settings, lastErr string) (str
 	}
 	if !newer {
 		d.SetUpdateNote("")
+		d.SetUpdateAvailable("")
 		return "", ""
 	}
-	exe, err := updateTarget()
+	if !cfg.AutoUpdate {
+		if d.UpdateAvailable() != r.Version {
+			log.Printf("update: %s is available (sshvault update)", r.Version)
+		}
+		d.SetUpdateAvailable(r.Version)
+		d.SetUpdateNote(r.Version + " available")
+		return "", ""
+	}
+	d.SetUpdateAvailable("")
+	exe, err := app.UpdateTarget()
 	if err != nil {
 		return fail(err)
 	}

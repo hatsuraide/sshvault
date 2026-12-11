@@ -22,6 +22,10 @@ import (
 // APIBase is the GitHub API URL of the repository (replaced in tests).
 var APIBase = "https://api.github.com/repos/hatsuraide/sshvault"
 
+// WebBase is the repository's web URL, used when the API fails (it allows
+// only 60 unauthenticated requests per hour and address). Replaced in tests.
+var WebBase = "https://github.com/hatsuraide/sshvault"
+
 // Release is the newest published release.
 type Release struct {
 	Version  string // without the leading v
@@ -86,8 +90,74 @@ func get(ctx context.Context, url, ua string) (*http.Response, error) {
 // AssetName is the release binary for this machine.
 func AssetName() string { return "sshvault-" + runtime.GOOS + "-" + runtime.GOARCH }
 
-// Latest asks GitHub for the newest release.
+// Latest asks GitHub for the newest release: through the API, or when that
+// fails (rate limit), through the web pages.
 func Latest(ctx context.Context, current string) (Release, error) {
+	r, err := latestAPI(ctx, current)
+	if err == nil {
+		return r, nil
+	}
+	r, werr := latestWeb(ctx, current)
+	if werr != nil {
+		return Release{}, fmt.Errorf("%v; fallback: %v", err, werr)
+	}
+	return r, nil
+}
+
+// noRedirect is client without following redirects (to read Location).
+var noRedirect = &http.Client{
+	Timeout:       30 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+// latestWeb reads the newest tag from the redirect of /releases/latest and
+// looks for the assets at their fixed download URLs.
+func latestWeb(ctx context.Context, current string) (Release, error) {
+	ua := "sshvault/" + current
+	req, err := http.NewRequestWithContext(ctx, "GET", WebBase+"/releases/latest", nil)
+	if err != nil {
+		return Release{}, err
+	}
+	req.Header.Set("User-Agent", ua)
+	resp, err := noRedirect.Do(req)
+	if err != nil {
+		return Release{}, err
+	}
+	resp.Body.Close()
+	loc := resp.Header.Get("Location")
+	i := strings.LastIndex(loc, "/tag/")
+	if resp.StatusCode/100 != 3 || i < 0 {
+		return Release{}, fmt.Errorf("GET %s/releases/latest: %s, no release tag", WebBase, resp.Status)
+	}
+	tag := loc[i+len("/tag/"):]
+	if !Released(tag) {
+		return Release{}, fmt.Errorf("unexpected release tag %q", tag)
+	}
+	r := Release{Version: strings.TrimPrefix(tag, "v")}
+	exists := func(url string) bool {
+		req, err := http.NewRequestWithContext(ctx, "HEAD", url, nil)
+		if err != nil {
+			return false
+		}
+		req.Header.Set("User-Agent", ua)
+		resp, err := client.Do(req)
+		if err != nil {
+			return false
+		}
+		resp.Body.Close()
+		return resp.StatusCode == 200
+	}
+	base := WebBase + "/releases/download/" + tag + "/" + AssetName()
+	if exists(base) { // missing while the release is still being built
+		r.AssetURL = base
+		if exists(base + ".sha256") {
+			r.SumURL = base + ".sha256"
+		}
+	}
+	return r, nil
+}
+
+func latestAPI(ctx context.Context, current string) (Release, error) {
 	resp, err := get(ctx, APIBase+"/releases/latest", "sshvault/"+current)
 	if err != nil {
 		return Release{}, err
