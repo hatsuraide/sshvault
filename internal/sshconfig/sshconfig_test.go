@@ -25,7 +25,7 @@ func TestRenderAndWrite(t *testing.T) {
 	got, _ := os.ReadFile(out)
 	s := string(got)
 	for _, want := range []string{
-		"Host web\n    HostName 10.0.0.5\n    Port 2222\n    User root\n",
+		"Host web 10.0.0.5\n    HostName 10.0.0.5\n    Port 2222\n    User root\n",
 		"IdentityFile " + filepath.Join(dir, "pub", "my-key-c1.pub"),
 		"IdentitiesOnly yes", "ProxyJump bastion", "Host *.lan 10.3.0.*\n",
 	} {
@@ -68,7 +68,7 @@ func TestRenderRejectsInjection(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(string(b), "Host p ok.lan") {
+	if !strings.Contains(string(b), "Host p p.example.com ok.lan") {
 		t.Errorf("valid pattern dropped or invalid kept:\n%s", b)
 	}
 	// pub file stays inside the pub dir
@@ -90,7 +90,31 @@ func TestAliasCollisionsAndJumpLoops(t *testing.T) {
 	if strings.Contains(s, "ProxyJump") {
 		t.Errorf("loop must not render ProxyJump:\n%s", s)
 	}
-	if !strings.Contains(s, "Host a-b\n") || !strings.Contains(s, "Host a-b-2\n") {
+	if !strings.Contains(s, "Host a-b 1.1.1.1\n") || !strings.Contains(s, "Host a-b-2 2.2.2.2\n") {
 		t.Errorf("alias collision not resolved:\n%s", s)
+	}
+}
+
+func TestHostNameIsAPattern(t *testing.T) {
+	d := vault.NewDocument()
+	d.Put(&vault.Entry{ID: "t", Kind: vault.KindHost, Name: "TINASHA", Hostname: "tinasha.lan", Patterns: []string{"tina"}})
+	d.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "same", Hostname: "same"})
+	d.Put(&vault.Entry{ID: "d1", Kind: vault.KindHost, Name: "dup1", Hostname: "10.0.0.9"})
+	d.Put(&vault.Entry{ID: "d2", Kind: vault.KindHost, Name: "dup2", Hostname: "10.0.0.9", User: "other"})
+	d.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "pat", Hostname: "x.lan", Patterns: []string{"10.0.0.7"}})
+	d.Put(&vault.Entry{ID: "q", Kind: vault.KindHost, Name: "q", Hostname: "10.0.0.7"})
+	d.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "alias-clash", Hostname: "pat"})
+	s := Render(d, func(*vault.Entry) string { return "x" })
+	for _, want := range []string{
+		"Host TINASHA tinasha.lan tina\n",
+		"Host same\n",
+		"Host dup1\n", "Host dup2\n", // shared address: neither block claims it
+		"Host q\n",           // already another host's pattern
+		"Host alias-clash\n", // already another host's alias
+		"Host pat x.lan 10.0.0.7\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
 	}
 }
