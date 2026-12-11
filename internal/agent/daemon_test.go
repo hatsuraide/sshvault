@@ -279,3 +279,47 @@ func TestStalePassphraseKeyIsServed(t *testing.T) {
 		t.Fatalf("got %d keys, want 1", len(keys))
 	}
 }
+
+// A lock the user asked for holds: the keyring/environment auto-unlock must
+// not undo it, only an explicit Unlock does.
+func TestLockIsNotAutoUnlocked(t *testing.T) {
+	dir, p, _ := mkVault(t)
+	t.Setenv("SSHVAULT_PASSPHRASE", "pw")
+	d := New(cfgFor(dir, p, "own", ""))
+	d.tryAutoUnlock()
+	if d.Locked() {
+		t.Fatal("auto-unlock at start did not work")
+	}
+	d.Lock()
+	d.tryAutoUnlock()
+	if !d.Locked() {
+		t.Fatal("auto-unlock undid a requested lock")
+	}
+	if err := d.Unlock("pw"); err != nil || d.Locked() {
+		t.Fatalf("explicit unlock: %v", err)
+	}
+	d.Lock()
+	if err := d.Unlock("pw"); err != nil {
+		t.Fatal(err)
+	}
+	d.Lock()
+	d.tryAutoUnlock()
+	if !d.Locked() {
+		t.Fatal("auto-unlock undid a lock after an unlock/lock cycle")
+	}
+
+	// the lock survives a daemon restart, an explicit unlock clears it
+	d2 := New(cfgFor(dir, p, "own", ""))
+	d2.tryAutoUnlock()
+	if !d2.Locked() {
+		t.Fatal("restarted daemon auto-unlocked a requested lock")
+	}
+	if err := d2.Unlock("pw"); err != nil {
+		t.Fatal(err)
+	}
+	d3 := New(cfgFor(dir, p, "own", ""))
+	d3.tryAutoUnlock()
+	if d3.Locked() {
+		t.Fatal("auto-unlock stays off after an explicit unlock")
+	}
+}

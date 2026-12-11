@@ -105,7 +105,9 @@ var commands = []cmdHelp{
 		about: "Also caches the passphrase in the keyring, so the daemon unlocks at login."},
 	{name: "lock", group: "Vault and daemon", summary: "Lock the daemon",
 		usage: []string{"lock [--forget]"},
-		opts:  [][2]string{{"--forget", "also remove the passphrase from the keyring"}}},
+		about: "Stays locked, also across daemon restarts, until sshvault unlock or the next login " +
+			"(where the keyring unlocks it again unless --forget was used).",
+		opts: [][2]string{{"--forget", "also remove the passphrase from the keyring"}}},
 	{name: "status", group: "Vault and daemon", summary: "Show settings and state",
 		usage: []string{"status"}},
 	{name: "move-vault", group: "Vault and daemon", summary: "Move the vault file",
