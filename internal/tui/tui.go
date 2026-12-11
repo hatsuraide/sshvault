@@ -1211,7 +1211,7 @@ func (m model) viewSettings() string {
 	if cfg.AutoUpdate {
 		row("Auto-update", cOK.Render("on"), "", 2)
 	} else {
-		row("Auto-update", cDim.Render("off"), "new releases are shown on the Status tab (U installs)", 3)
+		row("Auto-update", cDim.Render("off"), "new releases are shown on the Status tab", 3)
 	}
 	if cfg.SudoCommand {
 		row("sshvault sudo", cOK.Render("on"), "sshvault sudo <host> -- <command>", 2)
