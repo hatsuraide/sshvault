@@ -274,6 +274,24 @@ func dispatch(cmd string, args []string) error {
 		fmt.Println("vault moved to", next.Path)
 		return nil
 
+	case "sudo":
+		if len(args) > 1 && args[1] == "--" {
+			args = append(args[:1:1], args[2:]...)
+		}
+		if len(args) < 2 || args[0] == "--" {
+			return usageErr("sudo")
+		}
+		cfg, err := settings.Load()
+		if err != nil {
+			return err
+		}
+		code, err := agent.Sudo(cfg.Agent.Socket, args[0], args[1:], os.Stdin, os.Stdout, os.Stderr)
+		if err != nil {
+			return err
+		}
+		os.Exit(code)
+		return nil
+
 	case "sudo-password":
 		f := parseFlags(args, "clear")
 		if len(f.pos) != 1 {
@@ -526,6 +544,9 @@ func printEntry(e *vault.Entry) error {
 	row("passphrase", e.Passphrase)
 	row("password", e.Password)
 	row("sudo password", e.SudoPassword)
+	if e.Kind == vault.KindHost {
+		row("run as root", "sshvault sudo "+sshconfig.Alias(e.Name)+" -- <command>")
+	}
 	row("updated", e.UpdatedAt.Format("2006-01-02 15:04:05Z"))
 	return w.Flush()
 }

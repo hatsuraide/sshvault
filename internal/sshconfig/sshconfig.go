@@ -52,28 +52,27 @@ func quote(p string) string {
 	return p
 }
 
-// Render returns the config text. pubPath maps a credential to the path of its
-// public key file (callers write those files; see Write).
-func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
-	var b strings.Builder
-	b.WriteString(Header)
+// SudoHint is the line that tells readers of the config (people and AI
+// agents) how to run commands as root without seeing the sudo password.
+const SudoHint = "# Run a command as root on a host: sshvault sudo <Host> -- <command>\n" +
+	"# (sshvault enters the sudo password itself; it is never shown.)\n"
 
-	type item struct {
-		e     *vault.Entry
-		alias string
-	}
-	var specific, generic []item
+type item struct {
+	e     *vault.Entry
+	alias string
+}
+
+// plan picks the hosts that are rendered: specific ones (with a HostName and a
+// unique alias) and pattern-only ones. Invalid hosts are reported in skipped.
+func plan(doc *vault.Document) (specific, generic []item, skipped [][2]string) {
 	used := map[string]bool{}
-	skip := func(e *vault.Entry, why string) {
-		fmt.Fprintf(&b, "\n# skipped %q: %s\n", Alias(e.Name), why)
-	}
 	for _, h := range doc.Live(vault.KindHost) {
 		if h.Hostname != "" && !vault.ValidHostname(h.Hostname) {
-			skip(h, "invalid hostname")
+			skipped = append(skipped, [2]string{Alias(h.Name), "invalid hostname"})
 			continue
 		}
 		if user := effectiveUser(doc, h); user != "" && !vault.ValidUser(user) {
-			skip(h, "invalid user")
+			skipped = append(skipped, [2]string{Alias(h.Name), "invalid user"})
 			continue
 		}
 		it := item{e: h}
@@ -89,6 +88,31 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 			generic = append(generic, it)
 		}
 	}
+	return
+}
+
+// Aliases maps host IDs to the Host alias they get in the rendered config.
+// Hosts without one (pattern-only or skipped) are absent.
+func Aliases(doc *vault.Document) map[string]string {
+	specific, _, _ := plan(doc)
+	out := map[string]string{}
+	for _, it := range specific {
+		out[it.e.ID] = it.alias
+	}
+	return out
+}
+
+// Render returns the config text. pubPath maps a credential to the path of its
+// public key file (callers write those files; see Write).
+func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
+	var b strings.Builder
+	b.WriteString(Header)
+	b.WriteString(SudoHint)
+
+	specific, generic, skipped := plan(doc)
+	for _, s := range skipped {
+		fmt.Fprintf(&b, "\n# skipped %q: %s\n", s[0], s[1])
+	}
 	aliasOf := map[string]string{}
 	for _, it := range specific {
 		aliasOf[it.e.ID] = it.alias
@@ -102,6 +126,9 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 		}
 		pats = append(pats, validPatterns(h.Patterns)...)
 		fmt.Fprintf(&b, "\nHost %s\n", strings.Join(pats, " "))
+		if it.alias != "" && h.SudoPassword != "" {
+			fmt.Fprintf(&b, "    # sudo: sshvault sudo %s -- <command>\n", it.alias)
+		}
 		if h.Hostname != "" {
 			fmt.Fprintf(&b, "    HostName %s\n", h.Hostname)
 		}

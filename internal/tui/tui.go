@@ -264,6 +264,7 @@ func settingsForm(cfg settings.Settings) *form {
 		textField("pushTarget", "Push target socket", "", tildify(cfg.Agent.PushTarget)),
 		choiceField("keyring", "Unlock via keyring", "Unlocks the daemon at login", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
 		choiceField("autoUpdate", "Auto-update", "The daemon installs new releases", []string{"yes", "no"}, yesNo(cfg.AutoUpdate)),
+		choiceField("sudoCommand", "sshvault sudo", "Runs commands as root with the stored sudo password, without showing it", []string{"yes", "no"}, yesNo(cfg.SudoCommand)),
 		textField("sshConfig", "ssh config output", "", tildify(cfg.SSHConfigPath)))
 }
 
@@ -585,6 +586,7 @@ func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	c.Agent.Mode, c.Agent.Socket, c.Agent.PushTarget = f.get("agentMode"), expand(f.get("socket")), expand(f.get("pushTarget"))
 	c.KeyringUnlock, c.SSHConfigPath = f.get("keyring") == "yes", expand(f.get("sshConfig"))
 	c.AutoUpdate = f.get("autoUpdate") == "yes"
+	c.SudoCommand = f.get("sudoCommand") == "yes"
 	if c.Agent.Socket == "" || c.SSHConfigPath == "" {
 		return m.fail(fmt.Errorf("agent socket and ssh config path cannot be empty"))
 	}
@@ -1166,6 +1168,11 @@ func (m model) viewSettings() string {
 		row("Auto-update", cOK.Render("on"), "", 2)
 	} else {
 		row("Auto-update", cDim.Render("off"), "sshvault update", 3)
+	}
+	if c.SudoCommand {
+		row("sshvault sudo", cOK.Render("on"), "sshvault sudo <host> -- <command>", 2)
+	} else {
+		row("sshvault sudo", cDim.Render("off"), "", 3)
 	}
 	switch _, err := os.Stat(c.SSHConfigPath); {
 	case err != nil:

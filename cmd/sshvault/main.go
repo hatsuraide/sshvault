@@ -38,7 +38,11 @@ func run(args []string) error {
 		printOverview(os.Stdout)
 		return nil
 	}
-	for _, a := range args[1:] {
+	opts := args[1:]
+	if args[0] == "sudo" && len(opts) > 1 {
+		opts = nil // the remote command's own flags are not ours
+	}
+	for _, a := range opts {
 		if a == "--help" || a == "-h" {
 			return runHelp(os.Stdout, args[:1])
 		}
