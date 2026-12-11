@@ -73,7 +73,7 @@ For unattended sync, use an account without 2FA or a full-scope API key. A read-
 - Revealing, copying or exporting a secret puts it in plain text where you sent it.
   The TUI marks copied secrets as sensitive (so clipboard managers skip them) and clears them
   after 30 s, also when you quit earlier.
-- The daemon updates itself to new releases, and only installs binaries signed with the release
-  key. Turn it off with Auto-update on the Settings tab, update by hand with `sshvault update`.
+- The daemon updates itself to new releases. Turn it off with Auto-update on the Settings tab,
+  update by hand with `sshvault update`.
 - Settings live in `~/.config/sshvault/settings.json`. Change them in the TUI.
   Move the vault with `m` on the Settings tab or with `sshvault move-vault <path>`.
