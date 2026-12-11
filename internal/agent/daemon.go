@@ -30,6 +30,11 @@ import (
 // CtlPath is the control socket belonging to an agent socket.
 func CtlPath(agentSock string) string { return agentSock + ".ctl" }
 
+// heldPath marks a lock the user asked for. It sits next to the socket (the
+// runtime dir), so the lock survives daemon restarts (settings saved, updates)
+// but not a reboot or a new login, where the keyring auto-unlock applies again.
+func heldPath(agentSock string) string { return agentSock + ".locked" }
+
 const pushTimeout = 10 * time.Second
 
 type Daemon struct {
@@ -42,6 +47,7 @@ type Daemon struct {
 	pushed   map[string]ssh.PublicKey
 	stamp    string // vault file mtime+size observed BEFORE the store was opened
 	lastAuto string // passphrase+stamp of the last failed auto-unlock (avoids retry storms)
+	held     bool   // locked on request: no auto-unlock until an explicit Unlock
 
 	lns []net.Listener
 
@@ -67,7 +73,8 @@ type Daemon struct {
 func (d *Daemon) SetUpdateNote(s string) { d.mu.Lock(); d.updateNote = s; d.mu.Unlock() }
 
 func New(cfg settings.Settings) *Daemon {
-	return &Daemon{cfg: cfg, pushed: map[string]ssh.PublicKey{}, syncNow: make(chan struct{}, 1)}
+	_, err := os.Lstat(heldPath(cfg.Agent.Socket))
+	return &Daemon{cfg: cfg, pushed: map[string]ssh.PublicKey{}, syncNow: make(chan struct{}, 1), held: err == nil}
 }
 
 func (d *Daemon) Locked() bool { d.mu.Lock(); defer d.mu.Unlock(); return d.store == nil }
@@ -91,7 +98,11 @@ func fileStamp(p string) string {
 }
 
 // Unlock opens the vault with passphrase and loads its keys.
-func (d *Daemon) Unlock(pass string) error {
+func (d *Daemon) Unlock(pass string) error { return d.unlock(pass, false) }
+
+// unlock is Unlock; auto unlocks (keyring, environment) give way to a lock the
+// user asked for, even one that arrives while the vault is being opened.
+func (d *Daemon) unlock(pass string, auto bool) error {
 	path := d.vaultPath()
 	stamp := fileStamp(path) // before Open: a write during Open is noticed later
 	st, err := vault.Open(path, pass)
@@ -99,12 +110,17 @@ func (d *Daemon) Unlock(pass string) error {
 		return err
 	}
 	d.mu.Lock()
+	if auto && d.held {
+		d.mu.Unlock()
+		return nil
+	}
 	if d.cfg.VaultPath != path { // moved meanwhile
 		d.mu.Unlock()
 		return fmt.Errorf("the vault was moved; try again")
 	}
-	d.pass, d.store, d.stamp = pass, st, stamp
+	d.pass, d.store, d.stamp, d.held = pass, st, stamp, false
 	d.mu.Unlock()
+	os.Remove(heldPath(d.cfg.Agent.Socket))
 	return d.load()
 }
 
@@ -147,11 +163,15 @@ func (d *Daemon) Move(path string) error {
 }
 
 // Lock forgets the passphrase and all keys and removes pushed keys. A push
-// failure is reported, but the daemon is locked either way.
+// failure is reported, but the daemon is locked either way. It stays locked
+// (no keyring auto-unlock) until Unlock is called or the daemon restarts.
 func (d *Daemon) Lock() error {
 	d.mu.Lock()
-	d.pass, d.store, d.keys, d.stamp, d.lastAuto = "", nil, nil, "", ""
+	d.pass, d.store, d.keys, d.stamp, d.lastAuto, d.held = "", nil, nil, "", "", true
 	d.mu.Unlock()
+	if err := os.WriteFile(heldPath(d.cfg.Agent.Socket), nil, 0o600); err != nil {
+		log.Printf("lock will not survive a daemon restart: %v", err)
+	}
 	return d.syncPush()
 }
 
@@ -389,7 +409,10 @@ func (d *Daemon) Shutdown() {
 }
 
 func (d *Daemon) tryAutoUnlock() {
-	if !d.Locked() {
+	d.mu.Lock()
+	skip := d.store != nil || d.held // unlocked, or locked on request
+	d.mu.Unlock()
+	if skip {
 		return
 	}
 	path := d.vaultPath()
@@ -416,7 +439,7 @@ func (d *Daemon) tryAutoUnlock() {
 	if same {
 		return // already failed with exactly this passphrase and file
 	}
-	if err := d.Unlock(pass); err != nil {
+	if err := d.unlock(pass, true); err != nil {
 		d.mu.Lock()
 		d.lastAuto = attempt
 		d.mu.Unlock()
