@@ -41,20 +41,20 @@ func run(args []string) error {
 		return fmt.Errorf("the signing key does not match the key built into sshvault 0.1.14")
 	}
 	version := strings.TrimPrefix(args[0], "v")
-	for _, f := range args[1:] {
-		fh, err := os.Open(f)
+	for _, path := range args[1:] {
+		file, err := os.Open(path)
 		if err != nil {
 			return err
 		}
-		h := sha256.New()
-		_, err = io.Copy(h, fh)
-		fh.Close()
+		hash := sha256.New()
+		_, err = io.Copy(hash, file)
+		file.Close()
 		if err != nil {
 			return err
 		}
-		msg := fmt.Sprintf("sshvault release v1\n%s\n%s\n%x\n", version, filepath.Base(f), h.Sum(nil))
+		msg := fmt.Sprintf("sshvault release v1\n%s\n%s\n%x\n", version, filepath.Base(path), hash.Sum(nil))
 		sig := ed25519.Sign(key, []byte(msg))
-		if err := os.WriteFile(f+".sig", []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644); err != nil {
+		if err := os.WriteFile(path+".sig", []byte(base64.StdEncoding.EncodeToString(sig)+"\n"), 0o644); err != nil {
 			return err
 		}
 	}

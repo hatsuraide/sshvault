@@ -26,18 +26,18 @@ func genKeyFile(t *testing.T, dir, name string) []byte {
 	return b
 }
 
-func mkVault(t *testing.T) (dir, path string, st *vault.Store) {
+func mkVault(t *testing.T) (dir, path string, store *vault.Store) {
 	t.Helper()
 	dir = t.TempDir()
 	path = filepath.Join(dir, "v.svlt")
 	var err error
-	if st, err = vault.Create(path, "pw"); err != nil {
+	if store, err = vault.Create(path, "pw"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := st.Doc.UpsertKey("k", genKeyFile(t, dir, "k"), "", false); err != nil {
+	if _, err := store.Doc.UpsertKey("k", genKeyFile(t, dir, "k"), "", false); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Save(); err != nil {
+	if err := store.Save(); err != nil {
 		t.Fatal(err)
 	}
 	return
@@ -49,7 +49,7 @@ func cfgFor(dir, path, mode, target string) settings.Settings {
 
 // An unresponsive push target must never block the agent itself.
 func TestHungPushTargetDoesNotFreezeAgent(t *testing.T) {
-	dir, p, _ := mkVault(t)
+	dir, path, _ := mkVault(t)
 	target := filepath.Join(dir, "target.sock")
 	l, err := net.Listen("unix", target)
 	if err != nil {
@@ -63,7 +63,7 @@ func TestHungPushTargetDoesNotFreezeAgent(t *testing.T) {
 			}
 		}
 	}()
-	d := New(cfgFor(dir, p, "both", target))
+	d := New(cfgFor(dir, path, "both", target))
 	go d.Unlock("pw")
 	time.Sleep(500 * time.Millisecond)
 	done := make(chan struct{})
@@ -77,15 +77,15 @@ func TestHungPushTargetDoesNotFreezeAgent(t *testing.T) {
 
 // The sync function works on a copy; concurrent loads must not race with it.
 func TestSyncAndReloadDoNotRace(t *testing.T) {
-	dir, p, _ := mkVault(t)
-	d := New(cfgFor(dir, p, "own", ""))
-	d.OnReload = func(st *vault.Store) { _ = st.Doc.Live("") }
-	d.SyncFunc = func(st *vault.Store) (string, *vault.Store, error) {
-		work := &vault.Store{Path: st.Path, Passphrase: st.Passphrase, Doc: st.Doc.Clone()}
+	dir, path, _ := mkVault(t)
+	d := New(cfgFor(dir, path, "own", ""))
+	d.OnReload = func(store *vault.Store) { _ = store.Doc.Live("") }
+	d.SyncFunc = func(store *vault.Store) (string, *vault.Store, error) {
+		work := &vault.Store{Path: store.Path, Passphrase: store.Passphrase, Doc: store.Doc.Clone()}
 		for i := 0; i < 50; i++ {
 			work.Doc.Put(&vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: "h"})
-			for _, e := range work.Doc.Entries {
-				e.Name = uuid.NewString()
+			for _, entry := range work.Doc.Entries {
+				entry.Name = uuid.NewString()
 			}
 		}
 		return "changed", work, nil
@@ -106,20 +106,20 @@ func TestSyncAndReloadDoNotRace(t *testing.T) {
 }
 
 func TestListenRefusesToDeleteRegularFiles(t *testing.T) {
-	p := filepath.Join(t.TempDir(), "precious")
-	os.WriteFile(p, []byte("data"), 0o600)
-	if l, err := listen(p); err == nil {
+	path := filepath.Join(t.TempDir(), "precious")
+	os.WriteFile(path, []byte("data"), 0o600)
+	if l, err := listen(path); err == nil {
 		l.Close()
 		t.Fatal("listen must refuse a non-socket path")
 	}
-	if b, _ := os.ReadFile(p); string(b) != "data" {
+	if b, _ := os.ReadFile(path); string(b) != "data" {
 		t.Fatal("regular file was removed")
 	}
 }
 
 func startAgent(t *testing.T, sock string) agent.Agent {
 	t.Helper()
-	kr := agent.NewKeyring()
+	keys := agent.NewKeyring()
 	l, err := net.Listen("unix", sock)
 	if err != nil {
 		t.Fatal(err)
@@ -131,35 +131,35 @@ func startAgent(t *testing.T, sock string) agent.Agent {
 			if err != nil {
 				return
 			}
-			go agent.ServeAgent(kr, c)
+			go agent.ServeAgent(keys, c)
 		}
 	}()
-	return kr
+	return keys
 }
 
 // Push mode loads keys into the other agent and Lock/Shutdown take them out again.
 func TestPushModeCleansUp(t *testing.T) {
-	dir, p, _ := mkVault(t)
+	dir, path, _ := mkVault(t)
 	target := filepath.Join(dir, "t.sock")
-	kr := startAgent(t, target)
-	d := New(cfgFor(dir, p, "push", target))
+	keys := startAgent(t, target)
+	d := New(cfgFor(dir, path, "push", target))
 	if err := d.Unlock("pw"); err != nil {
 		t.Fatal(err)
 	}
-	if l, _ := kr.List(); len(l) != 1 {
+	if l, _ := keys.List(); len(l) != 1 {
 		t.Fatalf("pushed %d keys, want 1", len(l))
 	}
 	if err := d.Lock(); err != nil {
 		t.Fatal(err)
 	}
-	if l, _ := kr.List(); len(l) != 0 {
+	if l, _ := keys.List(); len(l) != 0 {
 		t.Fatalf("%d keys left in the push target after lock", len(l))
 	}
 	if err := d.Unlock("pw"); err != nil {
 		t.Fatal(err)
 	}
 	d.Shutdown()
-	if l, _ := kr.List(); len(l) != 0 {
+	if l, _ := keys.List(); len(l) != 0 {
 		t.Fatal("keys left in the push target after shutdown")
 	}
 }
@@ -167,21 +167,21 @@ func TestPushModeCleansUp(t *testing.T) {
 // A vault edited by another process (CLI, file sync) is picked up, also when
 // the edit happens right after the daemon last loaded.
 func TestReloadsExternalEdits(t *testing.T) {
-	dir, p, _ := mkVault(t)
-	d := New(cfgFor(dir, p, "own", ""))
+	dir, path, _ := mkVault(t)
+	d := New(cfgFor(dir, path, "own", ""))
 	if err := d.Unlock("pw"); err != nil {
 		t.Fatal(err)
 	}
 	go d.watch()
 	for i, name := range []string{"k2", "k3"} {
-		st, err := vault.Open(p, "pw")
+		store, err := vault.Open(path, "pw")
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := st.Doc.UpsertKey(name, genKeyFile(t, dir, name), "", false); err != nil {
+		if _, err := store.Doc.UpsertKey(name, genKeyFile(t, dir, name), "", false); err != nil {
 			t.Fatal(err)
 		}
-		if err := st.Save(); err != nil {
+		if err := store.Save(); err != nil {
 			t.Fatal(err)
 		}
 		deadline := time.Now().Add(8 * time.Second)
@@ -196,12 +196,12 @@ func TestReloadsExternalEdits(t *testing.T) {
 
 // A wrong passphrase in the keyring must not make the daemon re-run scrypt every tick.
 func TestAutoUnlockBacksOff(t *testing.T) {
-	dir, p, _ := mkVault(t)
+	dir, path, _ := mkVault(t)
 	t.Setenv("SSHVAULT_PASSPHRASE", "wrong")
-	d := New(cfgFor(dir, p, "own", ""))
+	d := New(cfgFor(dir, path, "own", ""))
 	d.tryAutoUnlock()
 	d.mu.Lock()
-	first := d.lastAuto
+	first := d.lastAutoAttempt
 	d.mu.Unlock()
 	if first == "" {
 		t.Fatal("failed attempt not remembered")
@@ -218,22 +218,22 @@ func TestAutoUnlockBacksOff(t *testing.T) {
 // Moving the vault switches a running daemon over without a restart: it keeps
 // serving the keys and watches the new file from then on.
 func TestMoveSwitchesToNewFile(t *testing.T) {
-	dir, p, st := mkVault(t)
-	d := New(cfgFor(dir, p, "own", ""))
+	dir, path, store := mkVault(t)
+	d := New(cfgFor(dir, path, "own", ""))
 	if err := d.Unlock("pw"); err != nil {
 		t.Fatal(err)
 	}
 	go d.watch()
-	np := filepath.Join(dir, "moved", "v.svlt")
-	moved := &vault.Store{Path: np, Passphrase: "pw", Doc: st.Doc.Clone()}
+	newPath := filepath.Join(dir, "moved", "v.svlt")
+	moved := &vault.Store{Path: newPath, Passphrase: "pw", Doc: store.Doc.Clone()}
 	if err := moved.Save(); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Move(np); err != nil {
+	if err := d.Move(newPath); err != nil {
 		t.Fatal(err)
 	}
-	os.Remove(p)
-	if d.vaultPath() != np || d.KeyCount() != 1 || d.Locked() {
+	os.Remove(path)
+	if d.vaultPath() != newPath || d.KeyCount() != 1 || d.Locked() {
 		t.Fatalf("after move: path %s, %d keys, locked %v", d.vaultPath(), d.KeyCount(), d.Locked())
 	}
 	if _, err := moved.Doc.UpsertKey("k2", genKeyFile(t, dir, "k2"), "", false); err != nil {
@@ -254,12 +254,12 @@ func TestMoveSwitchesToNewFile(t *testing.T) {
 	if _, err := vault.Create(bad, "other"); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.Move(bad); err == nil || d.vaultPath() != np {
+	if err := d.Move(bad); err == nil || d.vaultPath() != newPath {
 		t.Fatal("move to a vault with another passphrase must fail")
 	}
 	// while locked only the path changes
 	d.Lock()
-	if err := d.Move(p); err != nil || d.vaultPath() != p {
+	if err := d.Move(path); err != nil || d.vaultPath() != path {
 		t.Fatal("locked move must just switch the path")
 	}
 }
@@ -269,12 +269,12 @@ func TestMoveSwitchesToNewFile(t *testing.T) {
 func TestStalePassphraseKeyIsServed(t *testing.T) {
 	doc := vault.NewDocument()
 	plain, _ := vault.GenerateKey("ed25519", "", "")
-	e, err := doc.UpsertKey("k", plain, "", false)
+	entry, err := doc.UpsertKey("k", plain, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.Passphrase = "stale-from-termix"
-	doc.Put(e)
+	entry.Passphrase = "stale-from-termix"
+	doc.Put(entry)
 	if keys := parseKeys(doc); len(keys) != 1 {
 		t.Fatalf("got %d keys, want 1", len(keys))
 	}
@@ -283,9 +283,9 @@ func TestStalePassphraseKeyIsServed(t *testing.T) {
 // A lock the user asked for holds: the keyring/environment auto-unlock must
 // not undo it, only an explicit Unlock does.
 func TestLockIsNotAutoUnlocked(t *testing.T) {
-	dir, p, _ := mkVault(t)
+	dir, path, _ := mkVault(t)
 	t.Setenv("SSHVAULT_PASSPHRASE", "pw")
-	d := New(cfgFor(dir, p, "own", ""))
+	d := New(cfgFor(dir, path, "own", ""))
 	d.tryAutoUnlock()
 	if d.Locked() {
 		t.Fatal("auto-unlock at start did not work")
@@ -309,7 +309,7 @@ func TestLockIsNotAutoUnlocked(t *testing.T) {
 	}
 
 	// the lock survives a daemon restart, an explicit unlock clears it
-	d2 := New(cfgFor(dir, p, "own", ""))
+	d2 := New(cfgFor(dir, path, "own", ""))
 	d2.tryAutoUnlock()
 	if !d2.Locked() {
 		t.Fatal("restarted daemon auto-unlocked a requested lock")
@@ -317,7 +317,7 @@ func TestLockIsNotAutoUnlocked(t *testing.T) {
 	if err := d2.Unlock("pw"); err != nil {
 		t.Fatal(err)
 	}
-	d3 := New(cfgFor(dir, p, "own", ""))
+	d3 := New(cfgFor(dir, path, "own", ""))
 	d3.tryAutoUnlock()
 	if d3.Locked() {
 		t.Fatal("auto-unlock stays off after an explicit unlock")
@@ -327,9 +327,9 @@ func TestLockIsNotAutoUnlocked(t *testing.T) {
 // Stopping the daemon must not leave the lock marker behind: the next start
 // unlocks from the keyring as usual.
 func TestShutdownDoesNotHoldTheLock(t *testing.T) {
-	dir, p, _ := mkVault(t)
+	dir, path, _ := mkVault(t)
 	t.Setenv("SSHVAULT_PASSPHRASE", "pw")
-	cfg := cfgFor(dir, p, "own", "")
+	cfg := cfgFor(dir, path, "own", "")
 	d := New(cfg)
 	d.tryAutoUnlock()
 	d.Shutdown()

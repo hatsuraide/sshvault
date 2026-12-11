@@ -14,17 +14,20 @@ import (
 )
 
 type Client struct {
-	base  string
-	hc    *http.Client
-	token string // API key (tmx_...) or JWT; empty = cookie session
+	baseURL    string
+	httpClient *http.Client
+	token      string // API key (tmx_...) or JWT; empty = cookie session
 }
 
 func NewClient(baseURL string) *Client {
 	jar, _ := cookiejar.New(nil)
-	return &Client{base: strings.TrimRight(baseURL, "/"), hc: &http.Client{Jar: jar, Timeout: 30 * time.Second}}
+	return &Client{
+		baseURL:    strings.TrimRight(baseURL, "/"),
+		httpClient: &http.Client{Jar: jar, Timeout: 30 * time.Second},
+	}
 }
 
-func (c *Client) SetToken(t string) { c.token = t }
+func (c *Client) SetToken(token string) { c.token = token }
 
 type apiError struct {
 	Status int
@@ -34,37 +37,37 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("termix: HTTP %d: %s", e.Status, e.Msg) }
 
 func (c *Client) do(method, path string, body, out any) error {
-	var rd io.Reader
+	var bodyReader io.Reader
 	if body != nil {
-		b, err := json.Marshal(body)
+		encoded, err := json.Marshal(body)
 		if err != nil {
 			return err
 		}
-		rd = bytes.NewReader(b)
+		bodyReader = bytes.NewReader(encoded)
 	}
-	req, err := http.NewRequest(method, c.base+path, rd)
+	req, err := http.NewRequest(method, c.baseURL+path, bodyReader)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Origin", c.base) // cookie-authenticated writes pass an origin check
+	req.Header.Set("Origin", c.baseURL) // cookie-authenticated writes pass an origin check
 	req.Header.Set("User-Agent", "sshvault")
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	resp, err := c.hc.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return err
 	}
 	defer resp.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 32<<20))
 	if resp.StatusCode/100 != 2 {
-		var e struct{ Error string }
-		_ = json.Unmarshal(data, &e)
+		var errBody struct{ Error string }
+		_ = json.Unmarshal(data, &errBody)
 		// only the server's own error message: a raw body (a proxy's page,
 		// or a server echoing the request) can carry what was sent, and
 		// these errors end up in the daemon log
-		msg := e.Error
+		msg := errBody.Error
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}
@@ -89,16 +92,16 @@ type LoginResult struct {
 }
 
 func (c *Client) Login(username, password string) (*LoginResult, error) {
-	var r struct {
-		Success      bool   `json:"success"`
-		RequiresTOTP bool   `json:"requires_totp"`
-		RequiresSF   bool   `json:"requires_second_factor"`
-		TempToken    string `json:"temp_token"`
+	var resp struct {
+		Success              bool   `json:"success"`
+		RequiresTOTP         bool   `json:"requires_totp"`
+		RequiresSecondFactor bool   `json:"requires_second_factor"`
+		TempToken            string `json:"temp_token"`
 	}
-	if err := c.do("POST", "/users/login", map[string]any{"username": username, "password": password}, &r); err != nil {
+	if err := c.do("POST", "/users/login", map[string]any{"username": username, "password": password}, &resp); err != nil {
 		return nil, err
 	}
-	return &LoginResult{TOTPRequired: r.RequiresTOTP || r.RequiresSF, TempToken: r.TempToken}, nil
+	return &LoginResult{TOTPRequired: resp.RequiresTOTP || resp.RequiresSecondFactor, TempToken: resp.TempToken}, nil
 }
 
 func (c *Client) VerifyTOTP(tempToken, code string) error {
@@ -108,13 +111,13 @@ func (c *Client) VerifyTOTP(tempToken, code string) error {
 // EnsureUnlocked makes sure the server can decrypt this user's data (an API
 // key session after a server restart needs the password once).
 func (c *Client) EnsureUnlocked(password string) error {
-	var st struct {
+	var status struct {
 		Unlocked bool `json:"unlocked"`
 	}
-	if err := c.do("GET", "/users/data-status", nil, &st); err != nil {
+	if err := c.do("GET", "/users/data-status", nil, &status); err != nil {
 		return err
 	}
-	if st.Unlocked {
+	if status.Unlocked {
 		return nil
 	}
 	if password == "" {
@@ -140,24 +143,24 @@ func num(v any) int {
 	return 0
 }
 
-func (o Obj) ID() int             { return num(o["id"]) }
-func (o Obj) Str(k string) string { s, _ := o[k].(string); return s }
-func (o Obj) Int(k string) int    { return num(o[k]) }
+func (o Obj) ID() int               { return num(o["id"]) }
+func (o Obj) Str(key string) string { s, _ := o[key].(string); return s }
+func (o Obj) Int(key string) int    { return num(o[key]) }
 func (o Obj) Tags() []string {
 	var out []string
-	switch t := o["tags"].(type) {
+	switch tags := o["tags"].(type) {
 	case []string:
-		out = append(out, t...)
+		out = append(out, tags...)
 	case []any:
-		for _, v := range t {
-			if s, ok := v.(string); ok {
-				out = append(out, s)
+		for _, v := range tags {
+			if tag, ok := v.(string); ok {
+				out = append(out, tag)
 			}
 		}
 	case string:
-		for _, s := range strings.Split(t, ",") {
-			if s = strings.TrimSpace(s); s != "" {
-				out = append(out, s)
+		for _, tag := range strings.Split(tags, ",") {
+			if tag = strings.TrimSpace(tag); tag != "" {
+				out = append(out, tag)
 			}
 		}
 	}
@@ -166,10 +169,10 @@ func (o Obj) Tags() []string {
 
 // UpdatedAt parses both "2006-01-02 15:04:05" and RFC 3339 timestamps.
 func (o Obj) UpdatedAt() time.Time {
-	s := o.Str("updatedAt")
+	raw := o.Str("updatedAt")
 	for _, layout := range []string{time.RFC3339Nano, "2006-01-02 15:04:05"} {
-		if t, err := time.ParseInLocation(layout, s, time.UTC); err == nil {
-			return t
+		if parsed, err := time.ParseInLocation(layout, raw, time.UTC); err == nil {
+			return parsed
 		}
 	}
 	return time.Time{}
@@ -178,15 +181,15 @@ func (o Obj) UpdatedAt() time.Time {
 // JumpHostID returns the first jump host id, or 0.
 func (o Obj) JumpHostID() int {
 	var list []any
-	switch j := o["jumpHosts"].(type) {
+	switch jumpHosts := o["jumpHosts"].(type) {
 	case []any:
-		list = j
+		list = jumpHosts
 	case string:
-		_ = json.Unmarshal([]byte(j), &list)
+		_ = json.Unmarshal([]byte(jumpHosts), &list)
 	}
 	if len(list) > 0 {
-		if m, ok := list[0].(map[string]any); ok {
-			return num(m["hostId"])
+		if first, ok := list[0].(map[string]any); ok {
+			return num(first["hostId"])
 		}
 	}
 	return 0
@@ -226,9 +229,9 @@ func (c *Client) CreateHost(body map[string]any) (Obj, error) {
 // any other core setting is re-filled from the (built-in or folder) default on
 // write, silently discarding our change (seen with jumpHosts). So mark the
 // settings sshvault writes. sshPort is not written by sshvault: left alone.
-func (c *Client) UpdateHost(id int, h Obj) error {
-	h.MarkOwned("auth", "username", "jumpHosts")
-	return c.do("PUT", fmt.Sprintf("/host/db/host/%d", id), h, nil)
+func (c *Client) UpdateHost(id int, host Obj) error {
+	host.MarkOwned("auth", "username", "jumpHosts")
+	return c.do("PUT", fmt.Sprintf("/host/db/host/%d", id), host, nil)
 }
 func (c *Client) DeleteHost(id int) error {
 	return c.do("DELETE", fmt.Sprintf("/host/db/host/%d", id), nil, nil)
@@ -237,23 +240,23 @@ func (c *Client) DeleteHost(id int) error {
 // RevealHostSecret returns a host's secret (field: password|key|keyPassword).
 // For credential-backed hosts the server resolves the credential's secret.
 func (c *Client) RevealHostSecret(id int, field string) (string, error) {
-	var r struct{ Value string }
-	err := c.do("GET", fmt.Sprintf("/host/db/host/%d/password?field=%s", id, field), nil, &r)
-	return r.Value, err
+	var resp struct{ Value string }
+	err := c.do("GET", fmt.Sprintf("/host/db/host/%d/password?field=%s", id, field), nil, &resp)
+	return resp.Value, err
 }
 
 // Connect logs in (or installs an API key) and makes sure the server can
 // decrypt the user's data. totp is called only if a second factor is required.
 func Connect(baseURL, user, password, apiKey string, totp func() (string, error)) (*Client, error) {
-	c := NewClient(baseURL)
+	client := NewClient(baseURL)
 	if apiKey != "" {
-		c.SetToken(apiKey)
+		client.SetToken(apiKey)
 	} else {
-		r, err := c.Login(user, password)
+		login, err := client.Login(user, password)
 		if err != nil {
 			return nil, err
 		}
-		if r.TOTPRequired {
+		if login.TOTPRequired {
 			if totp == nil {
 				return nil, fmt.Errorf("termix: two-factor code required; use an API key for unattended sync")
 			}
@@ -261,33 +264,33 @@ func Connect(baseURL, user, password, apiKey string, totp func() (string, error)
 			if err != nil {
 				return nil, err
 			}
-			if err := c.VerifyTOTP(r.TempToken, code); err != nil {
+			if err := client.VerifyTOTP(login.TempToken, code); err != nil {
 				return nil, err
 			}
 		}
 	}
-	return c, c.EnsureUnlocked(password)
+	return client, client.EnsureUnlocked(password)
 }
 
 // MarkOwned adds keys to defaultOverrides.core so the server keeps the
 // values we send instead of re-applying inherited defaults.
 func (o Obj) MarkOwned(keys ...string) {
-	ov, _ := o["defaultOverrides"].(map[string]any)
-	if ov == nil {
+	overrides, _ := o["defaultOverrides"].(map[string]any)
+	if overrides == nil {
 		return // field absent: the server infers ownership from the values
 	}
-	core, _ := ov["core"].([]any)
-	have := map[string]bool{}
+	core, _ := overrides["core"].([]any)
+	owned := map[string]bool{}
 	for _, v := range core {
-		if s, ok := v.(string); ok {
-			have[s] = true
+		if name, ok := v.(string); ok {
+			owned[name] = true
 		}
 	}
-	for _, k := range keys {
-		if !have[k] {
-			core = append(core, k)
-			have[k] = true
+	for _, key := range keys {
+		if !owned[key] {
+			core = append(core, key)
+			owned[key] = true
 		}
 	}
-	ov["core"] = core
+	overrides["core"] = core
 }

@@ -40,11 +40,11 @@ type Options struct {
 type Action struct{ Kind, Verb, Name, Detail string }
 
 func (a Action) String() string {
-	s := fmt.Sprintf("%-10s %-14s %s", a.Kind, a.Verb, a.Name)
+	line := fmt.Sprintf("%-10s %-14s %s", a.Kind, a.Verb, a.Name)
 	if a.Detail != "" {
-		s += "  (" + a.Detail + ")"
+		line += "  (" + a.Detail + ")"
 	}
-	return s
+	return line
 }
 
 // Info reports whether the action only informs (skip, keep, note, warn):
@@ -88,63 +88,72 @@ type Result struct {
 }
 
 type syncer struct {
-	doc  *vault.Document
-	r    Remote
-	o    Options
-	push bool
-	pull bool
-	res  *Result
+	doc    *vault.Document
+	remote Remote
+	opts   Options
+	push   bool
+	pull   bool
+	res    *Result
 
 	keepCreds, keepHosts bool // too many linked entries gone on Termix: no local deletes
 
-	credRID map[string]int // vault credential ID -> Termix credential id
-	hostRID map[string]int // vault host ID -> Termix host id
-	rhosts  map[int]Obj
+	credRID     map[string]int // vault credential ID -> Termix credential id
+	hostRID     map[string]int // vault host ID -> Termix host id
+	remoteHosts map[int]Obj    // Termix host id -> host, including hosts created during this sync
+}
+
+// sshHosts keeps the Termix hosts that use SSH (other connection types are not synced).
+func sshHosts(hosts []Obj) []Obj {
+	var out []Obj
+	for _, host := range hosts {
+		if connType := host.Str("connectionType"); connType == "" || connType == "ssh" {
+			out = append(out, host)
+		}
+	}
+	return out
 }
 
 // Sync reconciles doc with the remote Termix account.
-func Sync(doc *vault.Document, r Remote, o Options) (*Result, error) {
-	s := &syncer{doc: doc, r: r, o: o, res: &Result{}, credRID: map[string]int{}, hostRID: map[string]int{},
-		rhosts: map[int]Obj{}}
-	s.push, s.pull = o.Direction != "pull", o.Direction != "push"
-	creds, err := r.ListCredentials()
+func Sync(doc *vault.Document, remote Remote, opts Options) (*Result, error) {
+	s := &syncer{
+		doc:         doc,
+		remote:      remote,
+		opts:        opts,
+		push:        opts.Direction != "pull",
+		pull:        opts.Direction != "push",
+		res:         &Result{},
+		credRID:     map[string]int{},
+		hostRID:     map[string]int{},
+		remoteHosts: map[int]Obj{},
+	}
+	creds, err := remote.ListCredentials()
 	if err != nil {
 		return nil, err
 	}
-	hosts, err := r.ListHosts()
+	hosts, err := remote.ListHosts()
 	if err != nil {
 		return nil, err
 	}
-	var ssh []Obj
-	for _, h := range hosts {
-		if ct := h.Str("connectionType"); ct == "" || ct == "ssh" {
-			ssh = append(ssh, h)
-		}
-	}
-	if !o.DryRun && doc.DropDangling() {
+	remoteHosts := sshHosts(hosts)
+	if !opts.DryRun && doc.DropDangling() {
 		s.res.Changed = true // references to deleted entries were cleared
 	}
 	s.bindAccount()
-	s.credentials(creds, ssh)
-	s.hosts(ssh)
-	if !o.DryRun { // hosts created or edited above: look again so sudo passwords follow in the same run
-		if fresh, err := r.ListHosts(); err == nil {
-			ssh = ssh[:0]
-			for _, h := range fresh {
-				if ct := h.Str("connectionType"); ct == "" || ct == "ssh" {
-					ssh = append(ssh, h)
-				}
-			}
+	s.credentials(creds, remoteHosts)
+	s.hosts(remoteHosts)
+	if !opts.DryRun { // hosts created or edited above: look again so sudo passwords follow in the same run
+		if fresh, err := remote.ListHosts(); err == nil {
+			remoteHosts = sshHosts(fresh)
 		}
 	}
-	s.sudo(ssh)
+	s.sudo(remoteHosts)
 	s.stampAccount()
 	return s.res, nil
 }
 
 func (s *syncer) act(kind, verb, name, detail string, fn func() error) {
 	s.res.Actions = append(s.res.Actions, Action{kind, verb, name, detail})
-	if s.o.DryRun || fn == nil {
+	if s.opts.DryRun || fn == nil {
 		return
 	}
 	if err := fn(); err != nil {
@@ -157,7 +166,7 @@ func (s *syncer) act(kind, verb, name, detail string, fn func() error) {
 }
 
 func (s *syncer) local(fn func()) {
-	if !s.o.DryRun {
+	if !s.opts.DryRun {
 		fn()
 		s.res.Changed = true
 	}
@@ -166,32 +175,32 @@ func (s *syncer) local(fn func()) {
 // ---------- change tracking ----------
 
 func snap(parts ...string) string {
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
-	return hex.EncodeToString(h[:8])
+	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return hex.EncodeToString(sum[:8])
 }
 
-func sortedTags(t []string) string {
-	t = append([]string{}, t...)
-	sort.Strings(t)
-	return strings.Join(t, ",")
+func sortedTags(tags []string) string {
+	tags = append([]string{}, tags...)
+	sort.Strings(tags)
+	return strings.Join(tags, ",")
 }
 
-// decide says which side to take when content differs. base is the snapshot
-// from the last time both sides agreed; whichever side's content moved away
-// from it has changed. Only when both changed (a real conflict) does the newer
-// timestamp decide.
-func (s *syncer) decide(e *vault.Entry, ls, rs string, remoteT time.Time) (dir, why string) {
-	if e.SyncBase == "" {
+// decide says which side to take when content differs. The entry's SyncBase
+// is the snapshot from the last time both sides agreed; whichever side's
+// content moved away from it has changed. Only when both changed (a real
+// conflict) does the newer timestamp decide.
+func (s *syncer) decide(entry *vault.Entry, localSnap, remoteSnap string, remoteTime time.Time) (dir, why string) {
+	if entry.SyncBase == "" {
 		return "merge", "first sync of this entry: adopting Termix values, filling gaps"
 	}
-	lc, rc := ls != e.SyncBase, rs != e.SyncBase
+	localChanged, remoteChanged := localSnap != entry.SyncBase, remoteSnap != entry.SyncBase
 	switch {
-	case lc && !rc:
+	case localChanged && !remoteChanged:
 		return "push", "changed in the vault"
-	case !lc && rc:
+	case !localChanged && remoteChanged:
 		return "pull", "changed on Termix"
-	case lc && rc:
-		if e.UpdatedAt.After(remoteT) {
+	case localChanged && remoteChanged:
+		if entry.UpdatedAt.After(remoteTime) {
 			return "push", "changed on both sides: vault is newer"
 		}
 		return "pull", "changed on both sides: Termix is newer"
@@ -200,9 +209,9 @@ func (s *syncer) decide(e *vault.Entry, ls, rs string, remoteT time.Time) (dir, 
 }
 
 // mark records the content both sides now share.
-func (s *syncer) mark(e *vault.Entry, base string) {
-	if e.SyncBase != base {
-		s.local(func() { e.SyncBase = base })
+func (s *syncer) mark(entry *vault.Entry, base string) {
+	if entry.SyncBase != base {
+		s.local(func() { entry.SyncBase = base })
 	}
 }
 
@@ -213,17 +222,17 @@ func sameSet(a, b []string) bool {
 	return strings.Join(a, "\x00") == strings.Join(b, "\x00")
 }
 
-func nonNil(t []string) []string {
-	if t == nil {
+func nonNil(list []string) []string {
+	if list == nil {
 		return []string{}
 	}
-	return t
+	return list
 }
 
 // ---------- credentials ----------
 
-func credAuth(e *vault.Entry) string {
-	if e.CredType == vault.CredPassword {
+func credAuth(cred *vault.Entry) string {
+	if cred.CredType == vault.CredPassword {
 		return "password"
 	}
 	return "key"
@@ -232,129 +241,150 @@ func credAuth(e *vault.Entry) string {
 // revealKey reads a credential's private key through a host that uses it and
 // accepts it only if it matches wantPub (so a transient error or a wrong key
 // can never replace good local material).
-func (s *syncer) revealKey(credID int, rhosts []Obj, wantPub, passphrase string) string {
-	for _, h := range rhosts {
-		if h.Str("authType") != "credential" || h.Int("credentialId") != credID {
+func (s *syncer) revealKey(credID int, remoteHosts []Obj, wantPub, passphrase string) string {
+	for _, host := range remoteHosts {
+		if host.Str("authType") != "credential" || host.Int("credentialId") != credID {
 			continue
 		}
-		k, err := s.r.RevealHostSecret(h.ID(), "key")
-		if err != nil || k == "" {
+		key, err := s.remote.RevealHostSecret(host.ID(), "key")
+		if err != nil || key == "" {
 			continue
 		}
-		pub, err := vault.PublicFromPrivate([]byte(k), passphrase)
+		pub, err := vault.PublicFromPrivate([]byte(key), passphrase)
 		if err == nil && (wantPub == "" || vault.SamePublic(pub, wantPub)) {
-			return k
+			return key
 		}
 	}
 	return ""
 }
 
-func (s *syncer) credentials(rcreds, rhosts []Obj) {
+func (s *syncer) credentials(remoteCreds, remoteHosts []Obj) {
 	byID := map[int]Obj{}
-	for _, c := range rcreds {
-		byID[c.ID()] = c
+	for _, remoteCred := range remoteCreds {
+		byID[remoteCred.ID()] = remoteCred
 	}
 	s.keepCreds = s.guard(vault.KindCredential, "credentials", func(id int) bool { return byID[id] != nil })
-	taken := map[int]bool{}
 	live := s.doc.Live(vault.KindCredential)
-	for _, e := range live { // link by stored id
-		if e.TermixID != 0 && byID[e.TermixID] != nil {
-			s.credRID[e.ID] = e.TermixID
-			taken[e.TermixID] = true
+	taken := s.linkCredentials(live, remoteCreds, byID)
+	s.credentialTombstones(byID, taken)
+	for _, cred := range live {
+		s.reconcileCredential(cred, byID, remoteHosts)
+	}
+	if s.pull {
+		s.createLocalCredentials(remoteCreds, taken, remoteHosts)
+	}
+}
+
+// linkCredentials pairs vault credentials with Termix ones, by stored id and
+// then by exact name. It returns the Termix ids that are taken.
+func (s *syncer) linkCredentials(live []*vault.Entry, remoteCreds []Obj, byID map[int]Obj) map[int]bool {
+	taken := map[int]bool{}
+	for _, cred := range live { // link by stored id
+		if cred.TermixID != 0 && byID[cred.TermixID] != nil {
+			s.credRID[cred.ID] = cred.TermixID
+			taken[cred.TermixID] = true
 		}
 	}
-	for _, e := range live { // then by exact name
-		if s.credRID[e.ID] != 0 || e.TermixID != 0 {
+	for _, cred := range live { // then by exact name
+		if s.credRID[cred.ID] != 0 || cred.TermixID != 0 {
 			continue
 		}
-		for _, c := range rcreds {
-			if !taken[c.ID()] && c.Str("name") == e.Name {
-				s.credRID[e.ID] = c.ID()
-				taken[c.ID()] = true
-				id := c.ID()
-				s.local(func() { e.TermixID = id })
+		for _, remoteCred := range remoteCreds {
+			if !taken[remoteCred.ID()] && remoteCred.Str("name") == cred.Name {
+				id := remoteCred.ID()
+				s.credRID[cred.ID] = id
+				taken[id] = true
+				s.local(func() { cred.TermixID = id })
 				break
 			}
 		}
 	}
-	for _, e := range s.doc.Entries { // tombstones
-		if e.Kind != vault.KindCredential || !e.Deleted || e.TermixID == 0 {
+	return taken
+}
+
+// credentialTombstones handles credentials deleted in the vault that still
+// exist on Termix; their Termix ids are marked as taken.
+func (s *syncer) credentialTombstones(byID map[int]Obj, taken map[int]bool) {
+	for _, cred := range s.doc.Entries {
+		if cred.Kind != vault.KindCredential || !cred.Deleted || cred.TermixID == 0 {
 			continue
 		}
-		if byID[e.TermixID] != nil {
-			taken[e.TermixID] = true
-			if s.o.Prune && s.push {
-				id := e.TermixID
-				s.act("credential", "delete remote", e.Name, "deleted locally", func() error { return s.r.DeleteCredential(id) })
-			} else {
-				s.act("credential", "keep remote", e.Name, "deleted locally; deletion sync is off", nil)
-			}
+		if byID[cred.TermixID] == nil {
+			continue
+		}
+		taken[cred.TermixID] = true
+		if s.opts.Prune && s.push {
+			id := cred.TermixID
+			s.act("credential", "delete remote", cred.Name, "deleted locally", func() error { return s.remote.DeleteCredential(id) })
+		} else {
+			s.act("credential", "keep remote", cred.Name, "deleted locally; deletion sync is off", nil)
 		}
 	}
+}
 
-	for _, e := range live {
-		rid := s.credRID[e.ID]
-		if rid == 0 {
-			s.credUnlinked(e)
-			continue
-		}
-		rc := byID[rid]
-		var detail Obj
-		if rid > 0 && (e.CredType == vault.CredPassword || s.pull) {
-			if d, err := s.r.GetCredential(rid); err == nil {
-				detail = d
-			}
-		}
-		remoteT := rc.UpdatedAt()
-		ls, rs := credSnapL(e), credSnapR(e, rc, detail)
-		if ls == rs {
-			s.mark(e, ls)
-			continue
-		}
-		_, secret := credDiff(e, rc, detail)
-		dir, why := s.decide(e, ls, rs, remoteT)
-		ent := e
-		switch {
-		case dir == "push" && s.push:
-			s.act("credential", "update remote", e.Name, why, func() error {
-				if err := s.r.UpdateCredential(rid, credBody(ent, secret, false)); err != nil {
-					return err
-				}
-				s.mark(ent, credSnapL(ent))
-				return nil
-			})
-		case dir == "pull" && s.pull:
-			s.act("credential", "update local", e.Name, why, nil)
-			s.local(func() {
-				s.pullCred(ent, rc, detail, rid, rhosts, false)
-				ent.UpdatedAt = vault.NotAfterNow(remoteT)
-				s.mark(ent, credSnapL(ent))
-			})
-		case dir == "merge":
-			s.mergeCred(e, rc, detail, rid, rhosts, why)
-		case dir != "":
-			s.act("credential", "skip", e.Name, why+" (direction forbids)", nil)
-		}
-	}
-
-	if !s.pull {
+// reconcileCredential brings a live vault credential and its Termix
+// counterpart (if any) in line.
+func (s *syncer) reconcileCredential(cred *vault.Entry, byID map[int]Obj, remoteHosts []Obj) {
+	remoteID := s.credRID[cred.ID]
+	if remoteID == 0 {
+		s.credUnlinked(cred)
 		return
 	}
-	for _, c := range rcreds { // remote-only credentials
-		if taken[c.ID()] {
+	remoteCred := byID[remoteID]
+	var detail Obj
+	if remoteID > 0 && (cred.CredType == vault.CredPassword || s.pull) {
+		if fetched, err := s.remote.GetCredential(remoteID); err == nil {
+			detail = fetched
+		}
+	}
+	remoteTime := remoteCred.UpdatedAt()
+	localSnap, remoteSnap := credSnapL(cred), credSnapR(cred, remoteCred, detail)
+	if localSnap == remoteSnap {
+		s.mark(cred, localSnap)
+		return
+	}
+	_, secret := credDiff(cred, remoteCred, detail)
+	dir, why := s.decide(cred, localSnap, remoteSnap, remoteTime)
+	switch {
+	case dir == "push" && s.push:
+		s.act("credential", "update remote", cred.Name, why, func() error {
+			if err := s.remote.UpdateCredential(remoteID, credBody(cred, secret, false)); err != nil {
+				return err
+			}
+			s.mark(cred, credSnapL(cred))
+			return nil
+		})
+	case dir == "pull" && s.pull:
+		s.act("credential", "update local", cred.Name, why, nil)
+		s.local(func() {
+			s.pullCred(cred, remoteCred, detail, remoteID, remoteHosts, false)
+			cred.UpdatedAt = vault.NotAfterNow(remoteTime)
+			s.mark(cred, credSnapL(cred))
+		})
+	case dir == "merge":
+		s.mergeCred(cred, remoteCred, detail, remoteID, remoteHosts, why)
+	case dir != "":
+		s.act("credential", "skip", cred.Name, why+" (direction forbids)", nil)
+	}
+}
+
+// createLocalCredentials adds the Termix credentials no vault entry is linked to.
+func (s *syncer) createLocalCredentials(remoteCreds []Obj, taken map[int]bool, remoteHosts []Obj) {
+	for _, remoteCred := range remoteCreds {
+		if taken[remoteCred.ID()] {
 			continue
 		}
-		rc, id := c, c.ID()
-		s.act("credential", "create local", rc.Str("name"), "", nil)
+		id := remoteCred.ID()
+		s.act("credential", "create local", remoteCred.Str("name"), "", nil)
 		s.local(func() {
-			detail, _ := s.r.GetCredential(id)
-			e := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, TermixID: id}
-			s.pullCred(e, rc, detail, id, rhosts, false)
-			s.doc.PutAt(e, rc.UpdatedAt())
-			s.credRID[e.ID] = id
-			s.mark(e, credSnapL(e))
-			if e.CredType == vault.CredKey && e.PrivateKey == "" {
-				s.res.Actions = append(s.res.Actions, Action{"credential", "note", e.Name, "private key not readable (no host uses it): public only"})
+			detail, _ := s.remote.GetCredential(id)
+			cred := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, TermixID: id}
+			s.pullCred(cred, remoteCred, detail, id, remoteHosts, false)
+			s.doc.PutAt(cred, remoteCred.UpdatedAt())
+			s.credRID[cred.ID] = id
+			s.mark(cred, credSnapL(cred))
+			if cred.CredType == vault.CredKey && cred.PrivateKey == "" {
+				s.res.Actions = append(s.res.Actions, Action{"credential", "note", cred.Name, "private key not readable (no host uses it): public only"})
 			}
 		})
 	}
@@ -365,30 +395,30 @@ func (s *syncer) credentials(rcreds, rhosts []Obj) {
 // links to another account are dropped (in this copy of the document), so
 // those entries are matched afresh instead of touching unrelated objects.
 func (s *syncer) bindAccount() {
-	if s.o.Account == "" {
+	if s.opts.Account == "" {
 		return
 	}
-	for _, e := range s.doc.Entries {
+	for _, entry := range s.doc.Entries {
 		switch {
-		case e.TermixID == 0 || e.TermixAccount == s.o.Account:
-		case e.TermixAccount == "":
-			e.TermixAccount = s.o.Account
-			s.res.Changed = !s.o.DryRun || s.res.Changed
+		case entry.TermixID == 0 || entry.TermixAccount == s.opts.Account:
+		case entry.TermixAccount == "":
+			entry.TermixAccount = s.opts.Account
+			s.res.Changed = !s.opts.DryRun || s.res.Changed
 		default:
-			e.TermixID, e.TermixAccount, e.SyncBase, e.SudoBase = 0, "", "", ""
-			s.res.Changed = !s.o.DryRun || s.res.Changed
+			entry.TermixID, entry.TermixAccount, entry.SyncBase, entry.SudoBase = 0, "", "", ""
+			s.res.Changed = !s.opts.DryRun || s.res.Changed
 		}
 	}
 }
 
 // stampAccount records the account on links made during this sync.
 func (s *syncer) stampAccount() {
-	if s.o.Account == "" || s.o.DryRun {
+	if s.opts.Account == "" || s.opts.DryRun {
 		return
 	}
-	for _, e := range s.doc.Entries {
-		if e.TermixID != 0 && e.TermixAccount != s.o.Account {
-			e.TermixAccount = s.o.Account
+	for _, entry := range s.doc.Entries {
+		if entry.TermixID != 0 && entry.TermixAccount != s.opts.Account {
+			entry.TermixAccount = s.opts.Account
 			s.res.Changed = true
 		}
 	}
@@ -399,20 +429,20 @@ func (s *syncer) stampAccount() {
 // real deletions. Then nothing is deleted unless Force (sync --prune).
 func (s *syncer) massGone(kind vault.Kind, exists func(int) bool) (gone int, refuse bool) {
 	linked := 0
-	for _, e := range s.doc.Live(kind) {
-		if e.TermixID != 0 {
+	for _, entry := range s.doc.Live(kind) {
+		if entry.TermixID != 0 {
 			linked++
-			if !exists(e.TermixID) {
+			if !exists(entry.TermixID) {
 				gone++
 			}
 		}
 	}
-	return gone, !s.o.Force && gone > 3 && gone*2 > linked
+	return gone, !s.opts.Force && gone > 3 && gone*2 > linked
 }
 
 // guard applies massGone when deletions would be pulled, and says so.
 func (s *syncer) guard(kind vault.Kind, plural string, exists func(int) bool) bool {
-	if !s.o.Prune || !s.pull {
+	if !s.opts.Prune || !s.pull {
 		return false
 	}
 	gone, refuse := s.massGone(kind, exists)
@@ -424,217 +454,217 @@ func (s *syncer) guard(kind vault.Kind, plural string, exists func(int) bool) bo
 }
 
 // credUnlinked handles a vault credential with no counterpart on Termix.
-func (s *syncer) credUnlinked(e *vault.Entry) {
-	if e.TermixID != 0 { // was linked, remote gone
-		if s.o.Prune && s.pull && !s.keepCreds {
-			s.act("credential", "delete local", e.Name, "deleted on Termix", nil)
-			s.local(func() { s.doc.Delete(e.ID) })
+func (s *syncer) credUnlinked(cred *vault.Entry) {
+	if cred.TermixID != 0 { // was linked, remote gone
+		if s.opts.Prune && s.pull && !s.keepCreds {
+			s.act("credential", "delete local", cred.Name, "deleted on Termix", nil)
+			s.local(func() { s.doc.Delete(cred.ID) })
 		} else if !s.keepCreds {
-			s.act("credential", "skip", e.Name, "deleted on Termix; deletion sync is off", nil)
+			s.act("credential", "skip", cred.Name, "deleted on Termix; deletion sync is off", nil)
 		}
 		return
 	}
-	if !s.push || e.NoSync {
+	if !s.push || cred.NoSync {
 		return
 	}
-	if e.CredType == vault.CredKey && e.PrivateKey == "" {
-		s.act("credential", "skip", e.Name, "public key only: add the private half first", nil)
+	if cred.CredType == vault.CredKey && cred.PrivateKey == "" {
+		s.act("credential", "skip", cred.Name, "public key only: add the private half first", nil)
 		return
 	}
-	if e.CredType == vault.CredPassword && e.Password == "" {
+	if cred.CredType == vault.CredPassword && cred.Password == "" {
 		return
 	}
-	ent := e
-	s.act("credential", "create remote", e.Name, "", func() error {
-		c, err := s.r.CreateCredential(credBody(ent, true, false))
+	s.act("credential", "create remote", cred.Name, "", func() error {
+		created, err := s.remote.CreateCredential(credBody(cred, true, false))
 		if err != nil {
 			return err
 		}
-		s.credRID[ent.ID] = c.ID()
-		ent.TermixID = c.ID()
+		s.credRID[cred.ID] = created.ID()
+		cred.TermixID = created.ID()
 		s.res.Changed = true
-		s.mark(ent, credSnapL(ent))
+		s.mark(cred, credSnapL(cred))
 		return nil
 	})
-	if s.o.DryRun {
-		s.credRID[e.ID] = -1
+	if s.opts.DryRun {
+		s.credRID[cred.ID] = -1
 	}
 }
 
 // mergeCred reconciles a credential seen for the first time on both sides
 // without destroying anything: Termix values win where present, and the
 // vault only fills fields Termix has empty.
-func (s *syncer) mergeCred(e *vault.Entry, rc, detail Obj, rid int, rhosts []Obj, why string) {
+func (s *syncer) mergeCred(cred *vault.Entry, remoteCred, detail Obj, remoteID int, remoteHosts []Obj, why string) {
 	if s.pull {
-		s.act("credential", "update local", e.Name, why, nil)
-		s.local(func() { s.pullCred(e, rc, detail, rid, rhosts, true) })
+		s.act("credential", "update local", cred.Name, why, nil)
+		s.local(func() { s.pullCred(cred, remoteCred, detail, remoteID, remoteHosts, true) })
 	}
-	if !s.push || s.o.DryRun {
-		s.local(func() { s.mark(e, credSnapL(e)) })
+	if !s.push || s.opts.DryRun {
+		s.local(func() { s.mark(cred, credSnapL(cred)) })
 		return
 	}
-	if credSnapL(e) != credSnapR(e, rc, detail) {
-		ent := e
-		_, secret := credDiff(e, rc, detail)
-		s.act("credential", "update remote", e.Name, "fill fields empty on Termix", func() error {
-			if err := s.r.UpdateCredential(rid, credBody(ent, secret, true)); err != nil {
+	if credSnapL(cred) != credSnapR(cred, remoteCred, detail) {
+		_, secret := credDiff(cred, remoteCred, detail)
+		s.act("credential", "update remote", cred.Name, "fill fields empty on Termix", func() error {
+			if err := s.remote.UpdateCredential(remoteID, credBody(cred, secret, true)); err != nil {
 				return err
 			}
-			s.mark(ent, credSnapL(ent))
+			s.mark(cred, credSnapL(cred))
 			return nil
 		})
 		return
 	}
-	s.mark(e, credSnapL(e))
+	s.mark(cred, credSnapL(cred))
 }
 
-func credSnapL(e *vault.Entry) string {
-	pub, _ := vault.CanonicalPublicKey(e.PublicKey)
-	if e.CredType == vault.CredPassword {
+func credSnapL(cred *vault.Entry) string {
+	pub, _ := vault.CanonicalPublicKey(cred.PublicKey)
+	if cred.CredType == vault.CredPassword {
 		pub = ""
 	}
-	return snap(e.Name, e.Folder, e.Username, e.Notes, sortedTags(e.Tags), credAuth(e), pub, e.Password, e.Passphrase)
+	return snap(cred.Name, cred.Folder, cred.Username, cred.Notes, sortedTags(cred.Tags), credAuth(cred), pub, cred.Password, cred.Passphrase)
 }
 
 // credSnapR is the remote view; secrets are only visible when detail was
 // fetched, otherwise the local value stands in so they never look changed.
-func credSnapR(e *vault.Entry, rc, detail Obj) string {
-	pub, _ := vault.CanonicalPublicKey(rc.Str("publicKey"))
-	if rc.Str("authType") == "password" {
+func credSnapR(cred *vault.Entry, remoteCred, detail Obj) string {
+	pub, _ := vault.CanonicalPublicKey(remoteCred.Str("publicKey"))
+	if remoteCred.Str("authType") == "password" {
 		pub = "" // Termix keeps the old public key when a key becomes a password
 	}
-	pw, pp := e.Password, e.Passphrase
+	password, keyPassphrase := cred.Password, cred.Passphrase
 	if detail != nil {
-		pw, pp = detail.Str("password"), detail.Str("keyPassword")
-		if rc.Str("authType") == "password" {
-			pp = e.Passphrase
+		password, keyPassphrase = detail.Str("password"), detail.Str("keyPassword")
+		if remoteCred.Str("authType") == "password" {
+			keyPassphrase = cred.Passphrase
 		} else {
-			pw = e.Password
+			password = cred.Password
 		}
 	}
-	return snap(rc.Str("name"), rc.Str("folder"), rc.Str("username"), rc.Str("description"), sortedTags(rc.Tags()), rc.Str("authType"), pub, pw, pp)
+	return snap(remoteCred.Str("name"), remoteCred.Str("folder"), remoteCred.Str("username"), remoteCred.Str("description"),
+		sortedTags(remoteCred.Tags()), remoteCred.Str("authType"), pub, password, keyPassphrase)
 }
 
 // credBody builds a credential write. fill omits empty values so a partial
 // update never blanks something that is set on the server.
-func credBody(e *vault.Entry, withSecret, fill bool) map[string]any {
-	b := map[string]any{"authType": credAuth(e), "tags": nonNil(e.Tags)}
-	put := func(k, v string) {
-		if v != "" || !fill {
-			b[k] = v
+func credBody(cred *vault.Entry, withSecret, fill bool) map[string]any {
+	body := map[string]any{"authType": credAuth(cred), "tags": nonNil(cred.Tags)}
+	put := func(key, value string) {
+		if value != "" || !fill {
+			body[key] = value
 		}
 	}
-	put("name", e.Name)
-	put("description", e.Notes)
-	put("folder", e.Folder)
-	put("username", e.Username)
-	if fill && len(e.Tags) == 0 {
-		delete(b, "tags")
+	put("name", cred.Name)
+	put("description", cred.Notes)
+	put("folder", cred.Folder)
+	put("username", cred.Username)
+	if fill && len(cred.Tags) == 0 {
+		delete(body, "tags")
 	}
 	if withSecret {
-		if e.CredType == vault.CredPassword {
-			put("password", e.Password)
-		} else if e.PrivateKey != "" {
-			b["key"] = e.PrivateKey
-			if e.Passphrase != "" {
-				b["keyPassword"] = e.Passphrase
+		if cred.CredType == vault.CredPassword {
+			put("password", cred.Password)
+		} else if cred.PrivateKey != "" {
+			body["key"] = cred.PrivateKey
+			if cred.Passphrase != "" {
+				body["keyPassword"] = cred.Passphrase
 			}
 		}
 	}
-	return b
+	return body
 }
 
 // credDiff compares everything we can see on both sides. secret reports a
 // difference in key material or password (never printed).
-func credDiff(e *vault.Entry, rc, detail Obj) (meta, secret bool) {
-	meta = e.Name != rc.Str("name") || e.Folder != rc.Str("folder") || e.Username != rc.Str("username") ||
-		e.Notes != rc.Str("description") || !sameSet(e.Tags, rc.Tags()) || credAuth(e) != rc.Str("authType")
-	if credAuth(e) != rc.Str("authType") {
+func credDiff(cred *vault.Entry, remoteCred, detail Obj) (meta, secret bool) {
+	meta = cred.Name != remoteCred.Str("name") || cred.Folder != remoteCred.Str("folder") ||
+		cred.Username != remoteCred.Str("username") || cred.Notes != remoteCred.Str("description") ||
+		!sameSet(cred.Tags, remoteCred.Tags()) || credAuth(cred) != remoteCred.Str("authType")
+	if credAuth(cred) != remoteCred.Str("authType") {
 		return meta, true // the type changed: the new secret must go along
 	}
-	switch e.CredType {
+	switch cred.CredType {
 	case vault.CredPassword:
-		secret = detail != nil && detail.Str("password") != e.Password
+		secret = detail != nil && detail.Str("password") != cred.Password
 	default:
-		if rp, ok := vault.CanonicalPublicKey(rc.Str("publicKey")); ok && e.PublicKey != "" {
-			secret = !vault.SamePublic(rp, e.PublicKey)
+		if remotePub, ok := vault.CanonicalPublicKey(remoteCred.Str("publicKey")); ok && cred.PublicKey != "" {
+			secret = !vault.SamePublic(remotePub, cred.PublicKey)
 		}
-		if detail != nil && e.PrivateKey != "" && detail.Str("keyPassword") != e.Passphrase {
+		if detail != nil && cred.PrivateKey != "" && detail.Str("keyPassword") != cred.Passphrase {
 			secret = true
 		}
 	}
 	return
 }
 
-// pullCred copies Termix values into e. It never discards local secret
+// pullCred copies Termix values into cred. It never discards local secret
 // material: a private key is replaced only by a revealed key that matches the
 // new remote public key. With fill, empty remote fields keep local values.
-func (s *syncer) pullCred(e *vault.Entry, rc, detail Obj, rid int, rhosts []Obj, fill bool) {
-	set := func(dst *string, v string) {
-		if v != "" || !fill {
-			*dst = v
+func (s *syncer) pullCred(cred *vault.Entry, remoteCred, detail Obj, remoteID int, remoteHosts []Obj, fill bool) {
+	set := func(dst *string, value string) {
+		if value != "" || !fill {
+			*dst = value
 		}
 	}
-	set(&e.Name, rc.Str("name"))
-	set(&e.Folder, rc.Str("folder"))
-	set(&e.Username, rc.Str("username"))
-	set(&e.Notes, rc.Str("description"))
-	if t := rc.Tags(); len(t) > 0 || !fill {
-		e.Tags = t
+	set(&cred.Name, remoteCred.Str("name"))
+	set(&cred.Folder, remoteCred.Str("folder"))
+	set(&cred.Username, remoteCred.Str("username"))
+	set(&cred.Notes, remoteCred.Str("description"))
+	if tags := remoteCred.Tags(); len(tags) > 0 || !fill {
+		cred.Tags = tags
 	}
-	wasPassword := e.CredType == vault.CredPassword
-	if rc.Str("authType") == "password" {
+	wasPassword := cred.CredType == vault.CredPassword
+	if remoteCred.Str("authType") == "password" {
 		if detail != nil && detail.Str("password") != "" {
-			e.SetType(vault.CredPassword) // the type changed on Termix and the password came along: drop the old key
+			cred.SetType(vault.CredPassword) // the type changed on Termix and the password came along: drop the old key
 		} else {
-			e.CredType = vault.CredPassword
+			cred.CredType = vault.CredPassword
 		}
 		if detail != nil {
-			set(&e.Password, detail.Str("password"))
+			set(&cred.Password, detail.Str("password"))
 		}
 		return
 	}
 	defer func() { // turned into a key on Termix: drop the old password once the key is here
-		if wasPassword && e.PrivateKey != "" && vault.SamePublic(e.PublicKey, rc.Str("publicKey")) {
-			e.Password = ""
+		if wasPassword && cred.PrivateKey != "" && vault.SamePublic(cred.PublicKey, remoteCred.Str("publicKey")) {
+			cred.Password = ""
 		}
 	}()
-	e.CredType = vault.CredKey
-	remotePass := ""
+	cred.CredType = vault.CredKey
+	remotePassphrase := ""
 	if detail != nil {
-		remotePass = detail.Str("keyPassword")
+		remotePassphrase = detail.Str("keyPassword")
 	}
-	rpub, rok := vault.CanonicalPublicKey(rc.Str("publicKey"))
+	remotePub, remotePubOK := vault.CanonicalPublicKey(remoteCred.Str("publicKey"))
 	switch {
-	case !rok:
+	case !remotePubOK:
 		// unusable remote key: keep whatever we have
-	case e.PublicKey == "" || !vault.SamePublic(e.PublicKey, rpub):
-		pass := remotePass
-		if pass == "" {
-			pass = e.Passphrase
+	case cred.PublicKey == "" || !vault.SamePublic(cred.PublicKey, remotePub):
+		passphrase := remotePassphrase
+		if passphrase == "" {
+			passphrase = cred.Passphrase
 		}
-		if k := s.revealKey(rid, rhosts, rpub, pass); k != "" {
-			e.PrivateKey, e.PublicKey, e.Passphrase = k, rpub, pass
-		} else if e.PrivateKey == "" {
-			e.PublicKey = rpub // nothing to lose: public-only credential
+		if key := s.revealKey(remoteID, remoteHosts, remotePub, passphrase); key != "" {
+			cred.PrivateKey, cred.PublicKey, cred.Passphrase = key, remotePub, passphrase
+		} else if cred.PrivateKey == "" {
+			cred.PublicKey = remotePub // nothing to lose: public-only credential
 		} else {
-			s.res.Actions = append(s.res.Actions, Action{"credential", "warn", e.Name, "key changed on Termix but its private half is not readable: kept the local key"})
+			s.res.Actions = append(s.res.Actions, Action{"credential", "warn", cred.Name, "key changed on Termix but its private half is not readable: kept the local key"})
 		}
 	default:
-		if remotePass != "" {
-			e.Passphrase = remotePass
+		if remotePassphrase != "" {
+			cred.Passphrase = remotePassphrase
 		}
 	}
 }
 
 // ---------- hosts ----------
 
-func (s *syncer) effUser(h *vault.Entry) string {
-	if h.User != "" {
-		return h.User
+func (s *syncer) effUser(host *vault.Entry) string {
+	if host.User != "" {
+		return host.User
 	}
-	if c := s.doc.Get(h.CredentialID); c != nil && !c.Deleted {
-		return c.Username
+	if cred := s.doc.Get(host.CredentialID); cred != nil && !cred.Deleted {
+		return cred.Username
 	}
 	return ""
 }
@@ -648,350 +678,391 @@ func port(p int) int {
 
 // safeRemoteHost reports whether a Termix host may be imported: its address
 // and user end up in the ssh config, so anything unusual is refused.
-func safeRemoteHost(h Obj) (bool, string) {
-	if !vault.ValidHostname(h.Str("ip")) {
+func safeRemoteHost(remoteHost Obj) (bool, string) {
+	if !vault.ValidHostname(remoteHost.Str("ip")) {
 		return false, "unsafe or empty address"
 	}
-	if u := h.Str("username"); u != "" && !vault.ValidUser(u) {
+	if user := remoteHost.Str("username"); user != "" && !vault.ValidUser(user) {
 		return false, "unsafe user name"
 	}
 	return true, ""
 }
 
-func (s *syncer) hosts(rhosts []Obj) {
+func (s *syncer) hosts(remoteHosts []Obj) {
 	byID := map[int]Obj{}
-	for _, h := range rhosts {
-		byID[h.ID()] = h
-		s.rhosts[h.ID()] = h
+	for _, remoteHost := range remoteHosts {
+		byID[remoteHost.ID()] = remoteHost
+		s.remoteHosts[remoteHost.ID()] = remoteHost
 	}
 	s.keepHosts = s.guard(vault.KindHost, "hosts", func(id int) bool { return byID[id] != nil })
-	taken := map[int]bool{}
 	live := s.doc.Live(vault.KindHost)
-	for _, e := range live {
-		if e.TermixID != 0 && byID[e.TermixID] != nil {
-			s.hostRID[e.ID] = e.TermixID
-			taken[e.TermixID] = true
+	taken := s.linkHosts(live, remoteHosts, byID)
+	s.hostTombstones(byID, taken)
+
+	// A1: create whatever is missing on either side (jump hosts come later).
+	for _, host := range live {
+		s.hostUnlinked(host)
+	}
+	if s.pull {
+		s.createLocalHosts(remoteHosts, taken)
+	}
+
+	// A2: reconcile every linked pair, jump hosts included.
+	for _, host := range s.doc.Live(vault.KindHost) {
+		s.reconcileHost(host)
+	}
+}
+
+// linkHosts pairs vault hosts with Termix ones: by stored id, then by exact
+// name and address, then by address, port and user. It returns the Termix
+// ids that are taken.
+func (s *syncer) linkHosts(live []*vault.Entry, remoteHosts []Obj, byID map[int]Obj) map[int]bool {
+	taken := map[int]bool{}
+	for _, host := range live {
+		if host.TermixID != 0 && byID[host.TermixID] != nil {
+			s.hostRID[host.ID] = host.TermixID
+			taken[host.TermixID] = true
 		}
 	}
-	link := func(e *vault.Entry, h Obj) {
-		s.hostRID[e.ID] = h.ID()
-		taken[h.ID()] = true
-		id := h.ID()
-		s.local(func() { e.TermixID = id })
+	link := func(host *vault.Entry, remoteHost Obj) {
+		id := remoteHost.ID()
+		s.hostRID[host.ID] = id
+		taken[id] = true
+		s.local(func() { host.TermixID = id })
+	}
+	linkable := func(host *vault.Entry) bool {
+		return s.hostRID[host.ID] == 0 && host.TermixID == 0 && host.Hostname != ""
 	}
 	// exact name and address first: a name alone is not enough, since the
 	// first sync adopts the Termix address and uploads the local sudo
 	// password, which must not go to a different machine of the same name
-	for _, e := range live {
-		if s.hostRID[e.ID] != 0 || e.TermixID != 0 || e.Hostname == "" {
+	for _, host := range live {
+		if !linkable(host) {
 			continue
 		}
-		for _, h := range rhosts {
-			if taken[h.ID()] || h.Str("name") != e.Name {
+		for _, remoteHost := range remoteHosts {
+			if taken[remoteHost.ID()] || remoteHost.Str("name") != host.Name {
 				continue
 			}
-			if !strings.EqualFold(h.Str("ip"), e.Hostname) {
-				s.act("host", "note", e.Name, "a Termix host has this name but another address: not linked", nil)
+			if !strings.EqualFold(remoteHost.Str("ip"), host.Hostname) {
+				s.act("host", "note", host.Name, "a Termix host has this name but another address: not linked", nil)
 				continue
 			}
-			link(e, h)
+			link(host, remoteHost)
 			break
 		}
 	}
-	for _, e := range live { // ... then same address/port/user
-		if s.hostRID[e.ID] != 0 || e.TermixID != 0 || e.Hostname == "" {
+	for _, host := range live { // ... then same address/port/user
+		if !linkable(host) {
 			continue
 		}
-		for _, h := range rhosts {
-			if !taken[h.ID()] && h.Str("ip") == e.Hostname && h.Int("port") == port(e.Port) && h.Str("username") == s.effUser(e) {
-				link(e, h)
+		for _, remoteHost := range remoteHosts {
+			sameTarget := remoteHost.Str("ip") == host.Hostname && remoteHost.Int("port") == port(host.Port) &&
+				remoteHost.Str("username") == s.effUser(host)
+			if !taken[remoteHost.ID()] && sameTarget {
+				link(host, remoteHost)
 				break
 			}
 		}
 	}
-	for _, e := range s.doc.Entries {
-		if e.Kind != vault.KindHost || !e.Deleted || e.TermixID == 0 || byID[e.TermixID] == nil {
+	return taken
+}
+
+// hostTombstones handles hosts deleted in the vault that still exist on
+// Termix; their Termix ids are marked as taken.
+func (s *syncer) hostTombstones(byID map[int]Obj, taken map[int]bool) {
+	for _, host := range s.doc.Entries {
+		if host.Kind != vault.KindHost || !host.Deleted || host.TermixID == 0 || byID[host.TermixID] == nil {
 			continue
 		}
-		taken[e.TermixID] = true
-		if s.o.Prune && s.push {
-			id := e.TermixID
-			s.act("host", "delete remote", e.Name, "deleted locally", func() error { return s.r.DeleteHost(id) })
+		taken[host.TermixID] = true
+		if s.opts.Prune && s.push {
+			id := host.TermixID
+			s.act("host", "delete remote", host.Name, "deleted locally", func() error { return s.remote.DeleteHost(id) })
 		} else {
-			s.act("host", "keep remote", e.Name, "deleted locally; deletion sync is off", nil)
-		}
-	}
-
-	// A1: create whatever is missing on either side (jump hosts come later).
-	for _, e := range live {
-		if s.hostRID[e.ID] != 0 {
-			continue
-		}
-		if e.TermixID != 0 { // was linked, remote gone
-			if s.o.Prune && s.pull && !s.keepHosts {
-				s.act("host", "delete local", e.Name, "deleted on Termix", nil)
-				s.local(func() { s.doc.Delete(e.ID) })
-			} else if !s.keepHosts {
-				s.act("host", "skip", e.Name, "deleted on Termix; deletion sync is off", nil)
-			}
-			continue
-		}
-		if !s.push || e.Hostname == "" {
-			continue // pattern-only entries are ssh-config only
-		}
-		user := s.effUser(e)
-		if user == "" {
-			s.act("host", "skip", e.Name, "no user: set one on the host or its credential", nil)
-			continue
-		}
-		ent := e
-		s.act("host", "create remote", e.Name, "", func() error {
-			h, err := s.r.CreateHost(s.newHostBody(ent, user))
-			if err != nil {
-				return err
-			}
-			s.hostRID[ent.ID] = h.ID()
-			ent.TermixID = h.ID()
-			s.rhosts[h.ID()] = h
-			s.res.Changed = true
-			return nil
-		})
-		if s.o.DryRun {
-			s.hostRID[e.ID] = -1
-		}
-	}
-	if s.pull {
-		credRev := s.revMap(s.credRID)
-		for _, h := range rhosts {
-			if taken[h.ID()] {
-				continue
-			}
-			if ok, why := safeRemoteHost(h); !ok {
-				s.act("host", "skip", h.Str("name"), "Termix host refused: "+why, nil)
-				continue
-			}
-			rh, id := h, h.ID()
-			s.act("host", "create local", rh.Str("name"), "", nil)
-			s.local(func() {
-				e := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, TermixID: id}
-				s.applyHost(e, rh, credRev, false)
-				s.doc.PutAt(e, rh.UpdatedAt())
-				s.hostRID[e.ID] = id
-			})
-		}
-	}
-
-	// A2: reconcile every linked pair, jump hosts included.
-	for _, e := range s.doc.Live(vault.KindHost) {
-		rid := s.hostRID[e.ID]
-		rh := s.rhosts[rid]
-		if rid <= 0 || rh == nil {
-			continue
-		}
-		remoteT := rh.UpdatedAt()
-		ls, rs := s.hostSnapL(e), s.hostSnapR(rh)
-		if ls == rs {
-			s.mark(e, ls)
-			continue
-		}
-		dir, why := s.decide(e, ls, rs, remoteT)
-		ent := e
-		switch {
-		case dir == "push" && s.push:
-			s.act("host", "update remote", e.Name, why, func() error { return s.pushHost(ent, rh, rid, false) })
-		case dir == "pull" && s.pull:
-			if ok, bad := safeRemoteHost(rh); !ok {
-				s.act("host", "skip", e.Name, "Termix host refused: "+bad, nil)
-				continue
-			}
-			s.act("host", "update local", e.Name, why, nil)
-			s.local(func() {
-				s.applyHost(ent, rh, s.revMap(s.credRID), false)
-				ent.UpdatedAt = vault.NotAfterNow(remoteT)
-				s.mark(ent, s.hostSnapL(ent))
-			})
-		case dir == "merge":
-			s.mergeHost(e, rh, rid, why)
-		case dir != "":
-			s.act("host", "skip", e.Name, why+" (direction forbids)", nil)
+			s.act("host", "keep remote", host.Name, "deleted locally; deletion sync is off", nil)
 		}
 	}
 }
 
-func (s *syncer) revMap(m map[string]int) map[int]*vault.Entry {
+// hostUnlinked handles a live vault host with no counterpart on Termix: it
+// was deleted there, or it is created there.
+func (s *syncer) hostUnlinked(host *vault.Entry) {
+	if s.hostRID[host.ID] != 0 {
+		return
+	}
+	if host.TermixID != 0 { // was linked, remote gone
+		if s.opts.Prune && s.pull && !s.keepHosts {
+			s.act("host", "delete local", host.Name, "deleted on Termix", nil)
+			s.local(func() { s.doc.Delete(host.ID) })
+		} else if !s.keepHosts {
+			s.act("host", "skip", host.Name, "deleted on Termix; deletion sync is off", nil)
+		}
+		return
+	}
+	if !s.push || host.Hostname == "" {
+		return // pattern-only entries are ssh-config only
+	}
+	user := s.effUser(host)
+	if user == "" {
+		s.act("host", "skip", host.Name, "no user: set one on the host or its credential", nil)
+		return
+	}
+	s.act("host", "create remote", host.Name, "", func() error {
+		created, err := s.remote.CreateHost(s.newHostBody(host, user))
+		if err != nil {
+			return err
+		}
+		s.hostRID[host.ID] = created.ID()
+		host.TermixID = created.ID()
+		s.remoteHosts[created.ID()] = created
+		s.res.Changed = true
+		return nil
+	})
+	if s.opts.DryRun {
+		s.hostRID[host.ID] = -1
+	}
+}
+
+// createLocalHosts adds the Termix hosts no vault entry is linked to.
+func (s *syncer) createLocalHosts(remoteHosts []Obj, taken map[int]bool) {
+	credByRemote := s.revMap(s.credRID)
+	for _, remoteHost := range remoteHosts {
+		if taken[remoteHost.ID()] {
+			continue
+		}
+		if ok, why := safeRemoteHost(remoteHost); !ok {
+			s.act("host", "skip", remoteHost.Str("name"), "Termix host refused: "+why, nil)
+			continue
+		}
+		id := remoteHost.ID()
+		s.act("host", "create local", remoteHost.Str("name"), "", nil)
+		s.local(func() {
+			host := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, TermixID: id}
+			s.applyHost(host, remoteHost, credByRemote, false)
+			s.doc.PutAt(host, remoteHost.UpdatedAt())
+			s.hostRID[host.ID] = id
+		})
+	}
+}
+
+// reconcileHost brings a linked vault host and its Termix host in line.
+func (s *syncer) reconcileHost(host *vault.Entry) {
+	remoteID := s.hostRID[host.ID]
+	remoteHost := s.remoteHosts[remoteID]
+	if remoteID <= 0 || remoteHost == nil {
+		return
+	}
+	remoteTime := remoteHost.UpdatedAt()
+	localSnap, remoteSnap := s.hostSnapL(host), s.hostSnapR(remoteHost)
+	if localSnap == remoteSnap {
+		s.mark(host, localSnap)
+		return
+	}
+	dir, why := s.decide(host, localSnap, remoteSnap, remoteTime)
+	switch {
+	case dir == "push" && s.push:
+		s.act("host", "update remote", host.Name, why, func() error { return s.pushHost(host, remoteHost, remoteID, false) })
+	case dir == "pull" && s.pull:
+		if ok, reason := safeRemoteHost(remoteHost); !ok {
+			s.act("host", "skip", host.Name, "Termix host refused: "+reason, nil)
+			return
+		}
+		s.act("host", "update local", host.Name, why, nil)
+		s.local(func() {
+			s.applyHost(host, remoteHost, s.revMap(s.credRID), false)
+			host.UpdatedAt = vault.NotAfterNow(remoteTime)
+			s.mark(host, s.hostSnapL(host))
+		})
+	case dir == "merge":
+		s.mergeHost(host, remoteHost, remoteID, why)
+	case dir != "":
+		s.act("host", "skip", host.Name, why+" (direction forbids)", nil)
+	}
+}
+
+// revMap inverts a vault ID -> Termix id map to Termix id -> live entry.
+func (s *syncer) revMap(remoteIDs map[string]int) map[int]*vault.Entry {
 	out := map[int]*vault.Entry{}
-	for vid, rid := range m {
-		if e := s.doc.Get(vid); e != nil && !e.Deleted && rid > 0 {
-			out[rid] = e
+	for vaultID, remoteID := range remoteIDs {
+		if entry := s.doc.Get(vaultID); entry != nil && !entry.Deleted && remoteID > 0 {
+			out[remoteID] = entry
 		}
 	}
 	return out
 }
 
-func (s *syncer) pushHost(e *vault.Entry, rh Obj, rid int, fill bool) error {
-	s.fillHost(rh, e, fill)
-	if err := s.r.UpdateHost(rid, rh); err != nil {
+func (s *syncer) pushHost(host *vault.Entry, remoteHost Obj, remoteID int, fill bool) error {
+	s.fillHost(remoteHost, host, fill)
+	if err := s.remote.UpdateHost(remoteID, remoteHost); err != nil {
 		return err
 	}
-	s.mark(e, s.hostSnapL(e))
+	s.mark(host, s.hostSnapL(host))
 	return nil
 }
 
-func (s *syncer) mergeHost(e *vault.Entry, rh Obj, rid int, why string) {
+func (s *syncer) mergeHost(host *vault.Entry, remoteHost Obj, remoteID int, why string) {
 	if s.pull {
-		if ok, bad := safeRemoteHost(rh); !ok {
-			s.act("host", "skip", e.Name, "Termix host refused: "+bad, nil)
+		if ok, reason := safeRemoteHost(remoteHost); !ok {
+			s.act("host", "skip", host.Name, "Termix host refused: "+reason, nil)
 			return
 		}
-		s.act("host", "update local", e.Name, why, nil)
-		s.local(func() { s.applyHost(e, rh, s.revMap(s.credRID), true) })
+		s.act("host", "update local", host.Name, why, nil)
+		s.local(func() { s.applyHost(host, remoteHost, s.revMap(s.credRID), true) })
 	}
-	if !s.push || s.o.DryRun {
-		s.local(func() { s.mark(e, s.hostSnapL(e)) })
+	if !s.push || s.opts.DryRun {
+		s.local(func() { s.mark(host, s.hostSnapL(host)) })
 		return
 	}
-	if s.hostSnapL(e) != s.hostSnapR(rh) {
-		ent := e
-		s.act("host", "update remote", e.Name, "fill fields empty on Termix", func() error { return s.pushHost(ent, rh, rid, true) })
+	if s.hostSnapL(host) != s.hostSnapR(remoteHost) {
+		s.act("host", "update remote", host.Name, "fill fields empty on Termix", func() error {
+			return s.pushHost(host, remoteHost, remoteID, true)
+		})
 		return
 	}
-	s.mark(e, s.hostSnapL(e))
+	s.mark(host, s.hostSnapL(host))
 }
 
-func (s *syncer) credRemoteID(h *vault.Entry) int {
-	if h.CredentialID == "" {
+func (s *syncer) credRemoteID(host *vault.Entry) int {
+	if host.CredentialID == "" {
 		return 0
 	}
-	return s.credRID[h.CredentialID]
+	return s.credRID[host.CredentialID]
 }
 
-func (s *syncer) jumpWant(e *vault.Entry) int {
-	if e.JumpHost == "" {
+func (s *syncer) jumpWant(host *vault.Entry) int {
+	if host.JumpHost == "" {
 		return 0
 	}
-	return s.hostRID[e.JumpHost]
+	return s.hostRID[host.JumpHost]
 }
 
-func (s *syncer) hostSnapL(e *vault.Entry) string {
-	return snap(e.Name, e.Hostname, strconv.Itoa(port(e.Port)), s.effUser(e), e.Folder, e.Notes, sortedTags(e.Tags),
-		strconv.Itoa(s.credRemoteID(e)), strconv.Itoa(s.jumpWant(e)))
+func (s *syncer) hostSnapL(host *vault.Entry) string {
+	return snap(host.Name, host.Hostname, strconv.Itoa(port(host.Port)), s.effUser(host), host.Folder, host.Notes,
+		sortedTags(host.Tags), strconv.Itoa(s.credRemoteID(host)), strconv.Itoa(s.jumpWant(host)))
 }
 
-func (s *syncer) hostSnapR(rh Obj) string {
+func (s *syncer) hostSnapR(remoteHost Obj) string {
 	cred := 0
-	if rh.Str("authType") == "credential" {
-		cred = rh.Int("credentialId")
+	if remoteHost.Str("authType") == "credential" {
+		cred = remoteHost.Int("credentialId")
 	}
-	jump := rh.JumpHostID()
+	jump := remoteHost.JumpHostID()
 	if jump != 0 && s.hostByRemote(jump) == nil {
 		jump = 0 // a jump through a host we do not track is not ours to manage
 	}
-	return snap(rh.Str("name"), rh.Str("ip"), strconv.Itoa(rh.Int("port")), rh.Str("username"), rh.Str("folder"), rh.Str("notes"),
-		sortedTags(rh.Tags()), strconv.Itoa(cred), strconv.Itoa(jump))
+	return snap(remoteHost.Str("name"), remoteHost.Str("ip"), strconv.Itoa(remoteHost.Int("port")), remoteHost.Str("username"),
+		remoteHost.Str("folder"), remoteHost.Str("notes"), sortedTags(remoteHost.Tags()), strconv.Itoa(cred), strconv.Itoa(jump))
 }
 
-func (s *syncer) hostByRemote(rid int) *vault.Entry { return s.revMap(s.hostRID)[rid] }
+func (s *syncer) hostByRemote(remoteID int) *vault.Entry { return s.revMap(s.hostRID)[remoteID] }
 
-func (s *syncer) newHostBody(e *vault.Entry, user string) map[string]any {
-	b := map[string]any{"name": e.Name, "ip": e.Hostname, "port": port(e.Port), "username": user,
-		"folder": e.Folder, "tags": nonNil(e.Tags), "notes": e.Notes, "authType": "none"}
-	if id := s.credRemoteID(e); id > 0 {
-		b["authType"], b["credentialId"] = "credential", id
+func (s *syncer) newHostBody(host *vault.Entry, user string) map[string]any {
+	body := map[string]any{"name": host.Name, "ip": host.Hostname, "port": port(host.Port), "username": user,
+		"folder": host.Folder, "tags": nonNil(host.Tags), "notes": host.Notes, "authType": "none"}
+	if id := s.credRemoteID(host); id > 0 {
+		body["authType"], body["credentialId"] = "credential", id
 	}
-	return b
+	return body
 }
 
 // fillHost writes the vault's view onto the full remote object. With fill,
 // empty vault values never overwrite what is on the server.
-func (s *syncer) fillHost(rh Obj, e *vault.Entry, fill bool) {
-	set := func(k, v string) {
-		if v != "" || !fill {
-			rh[k] = v
+func (s *syncer) fillHost(remoteHost Obj, host *vault.Entry, fill bool) {
+	set := func(key, value string) {
+		if value != "" || !fill {
+			remoteHost[key] = value
 		}
 	}
-	set("name", e.Name)
-	set("ip", e.Hostname)
-	rh["port"] = port(e.Port)
-	set("username", s.effUser(e))
-	set("folder", e.Folder)
-	set("notes", e.Notes)
-	if len(e.Tags) > 0 || !fill {
-		rh["tags"] = nonNil(e.Tags)
+	set("name", host.Name)
+	set("ip", host.Hostname)
+	remoteHost["port"] = port(host.Port)
+	set("username", s.effUser(host))
+	set("folder", host.Folder)
+	set("notes", host.Notes)
+	if len(host.Tags) > 0 || !fill {
+		remoteHost["tags"] = nonNil(host.Tags)
 	}
-	if id := s.credRemoteID(e); id > 0 {
-		rh["authType"], rh["credentialId"] = "credential", id
-	} else if rh.Str("authType") == "credential" && !fill {
-		rh["authType"] = "none"
-		delete(rh, "credentialId")
+	if id := s.credRemoteID(host); id > 0 {
+		remoteHost["authType"], remoteHost["credentialId"] = "credential", id
+	} else if remoteHost.Str("authType") == "credential" && !fill {
+		remoteHost["authType"] = "none"
+		delete(remoteHost, "credentialId")
 	}
-	if want := s.jumpWant(e); want > 0 {
-		rh["jumpHosts"] = []any{map[string]any{"hostId": want}}
-	} else if !fill && rh.JumpHostID() != 0 {
-		rh["jumpHosts"] = []any{}
+	if want := s.jumpWant(host); want > 0 {
+		remoteHost["jumpHosts"] = []any{map[string]any{"hostId": want}}
+	} else if !fill && remoteHost.JumpHostID() != 0 {
+		remoteHost["jumpHosts"] = []any{}
 	}
 }
 
-func (s *syncer) applyHost(e *vault.Entry, rh Obj, credRev map[int]*vault.Entry, fill bool) {
-	set := func(dst *string, v string) {
-		if v != "" || !fill {
-			*dst = v
+func (s *syncer) applyHost(host *vault.Entry, remoteHost Obj, credByRemote map[int]*vault.Entry, fill bool) {
+	set := func(dst *string, value string) {
+		if value != "" || !fill {
+			*dst = value
 		}
 	}
-	set(&e.Name, rh.Str("name"))
-	set(&e.Hostname, rh.Str("ip"))
-	set(&e.User, rh.Str("username"))
-	set(&e.Folder, rh.Str("folder"))
-	set(&e.Notes, rh.Str("notes"))
-	if p := rh.Int("port"); p != 0 {
-		e.Port = p
-		if p == 22 {
-			e.Port = 0
+	set(&host.Name, remoteHost.Str("name"))
+	set(&host.Hostname, remoteHost.Str("ip"))
+	set(&host.User, remoteHost.Str("username"))
+	set(&host.Folder, remoteHost.Str("folder"))
+	set(&host.Notes, remoteHost.Str("notes"))
+	if remotePort := remoteHost.Int("port"); remotePort != 0 {
+		host.Port = remotePort
+		if remotePort == 22 {
+			host.Port = 0
 		}
 	}
-	if t := rh.Tags(); len(t) > 0 || !fill {
-		e.Tags = t
+	if tags := remoteHost.Tags(); len(tags) > 0 || !fill {
+		host.Tags = tags
 	}
-	hostRev := s.revMap(s.hostRID)
-	if have := rh.JumpHostID(); have != 0 {
-		if j := hostRev[have]; j != nil && j.ID != e.ID && !s.jumpCycle(e, j) {
-			e.JumpHost = j.ID
+	hostByRemote := s.revMap(s.hostRID)
+	if remoteJump := remoteHost.JumpHostID(); remoteJump != 0 {
+		if jump := hostByRemote[remoteJump]; jump != nil && jump.ID != host.ID && !s.jumpCycle(host, jump) {
+			host.JumpHost = jump.ID
 		}
 	} else if !fill {
-		e.JumpHost = ""
+		host.JumpHost = ""
 	}
-	switch rh.Str("authType") {
+	switch remoteHost.Str("authType") {
 	case "credential":
-		if c := credRev[rh.Int("credentialId")]; c != nil {
-			e.CredentialID = c.ID
+		if cred := credByRemote[remoteHost.Int("credentialId")]; cred != nil {
+			host.CredentialID = cred.ID
 		}
 	case "password", "key":
-		if e.CredentialID != "" {
+		if host.CredentialID != "" {
 			return // inline auth was already imported
 		}
-		c := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, Name: e.Name + " (termix inline)",
-			Username: e.User, NoSync: true, CredType: vault.CredPassword}
-		if rh.Str("authType") == "key" {
-			c.CredType = vault.CredKey
-			c.PrivateKey, _ = s.r.RevealHostSecret(rh.ID(), "key")
-			c.Passphrase, _ = s.r.RevealHostSecret(rh.ID(), "keyPassword")
-			if c.PrivateKey != "" {
-				c.PublicKey, _ = vault.PublicFromPrivate([]byte(c.PrivateKey), c.Passphrase)
-			}
-		} else {
-			c.Password, _ = s.r.RevealHostSecret(rh.ID(), "password")
-		}
-		s.doc.Put(c)
-		e.CredentialID = c.ID
+		s.importInlineAuth(host, remoteHost)
 	}
 }
 
-// jumpCycle reports whether making e jump through j would create a loop.
-func (s *syncer) jumpCycle(e, j *vault.Entry) bool {
-	for i, cur := 0, j; cur != nil && i < 32; i++ {
-		if cur.ID == e.ID {
+// importInlineAuth stores the auth a Termix host carries itself (not through
+// a credential) as a vault credential that is never synced back.
+func (s *syncer) importInlineAuth(host *vault.Entry, remoteHost Obj) {
+	cred := &vault.Entry{ID: uuid.NewString(), Kind: vault.KindCredential, Name: host.Name + " (termix inline)",
+		Username: host.User, NoSync: true, CredType: vault.CredPassword}
+	if remoteHost.Str("authType") == "key" {
+		cred.CredType = vault.CredKey
+		cred.PrivateKey, _ = s.remote.RevealHostSecret(remoteHost.ID(), "key")
+		cred.Passphrase, _ = s.remote.RevealHostSecret(remoteHost.ID(), "keyPassword")
+		if cred.PrivateKey != "" {
+			cred.PublicKey, _ = vault.PublicFromPrivate([]byte(cred.PrivateKey), cred.Passphrase)
+		}
+	} else {
+		cred.Password, _ = s.remote.RevealHostSecret(remoteHost.ID(), "password")
+	}
+	s.doc.Put(cred)
+	host.CredentialID = cred.ID
+}
+
+// jumpCycle reports whether making host jump through jump would create a loop.
+func (s *syncer) jumpCycle(host, jump *vault.Entry) bool {
+	for i, hop := 0, jump; hop != nil && i < 32; i++ {
+		if hop.ID == host.ID {
 			return true
 		}
-		cur = s.doc.Get(cur.JumpHost)
+		hop = s.doc.Get(hop.JumpHost)
 	}
 	return false
 }
@@ -999,67 +1070,70 @@ func (s *syncer) jumpCycle(e, j *vault.Entry) bool {
 // sudo syncs each linked host's sudo password with the Termix host's
 // sudoPassword. The value is only read from Termix for linked hosts, and an
 // empty local value never clears a remote one.
-func (s *syncer) sudo(rhosts []Obj) {
+func (s *syncer) sudo(remoteHosts []Obj) {
 	byID := map[int]Obj{}
-	for _, h := range rhosts {
-		byID[h.ID()] = h
+	for _, remoteHost := range remoteHosts {
+		byID[remoteHost.ID()] = remoteHost
 	}
-	hash := func(v string) string {
-		if v == "" {
-			return ""
+	for _, host := range s.doc.Live(vault.KindHost) {
+		remoteID := s.hostRID[host.ID]
+		if remoteHost := byID[remoteID]; remoteHost != nil {
+			s.sudoHost(host, remoteHost, remoteID)
 		}
-		return snap(v)
 	}
-	for _, h := range s.doc.Live(vault.KindHost) {
-		rid := s.hostRID[h.ID]
-		rh := byID[rid]
-		if rh == nil {
-			continue
+}
+
+func sudoHash(password string) string {
+	if password == "" {
+		return ""
+	}
+	return snap(password)
+}
+
+// sudoHost syncs the sudo password of one linked host.
+func (s *syncer) sudoHost(host *vault.Entry, remoteHost Obj, remoteID int) {
+	remotePassword := ""
+	if has, _ := remoteHost["hasSudoPassword"].(bool); has {
+		revealed, err := s.remote.RevealHostSecret(remoteID, "sudoPassword")
+		if err != nil {
+			return
 		}
-		rv := ""
-		if has, _ := rh["hasSudoPassword"].(bool); has {
-			v, err := s.r.RevealHostSecret(rid, "sudoPassword")
-			if err != nil {
-				continue
+		remotePassword = revealed
+	}
+	localHash, remoteHash := sudoHash(host.SudoPassword), sudoHash(remotePassword)
+	if localHash == remoteHash {
+		if host.SudoBase != localHash {
+			s.local(func() { host.SudoBase = localHash })
+		}
+		return
+	}
+	var dir, why string
+	localChanged, remoteChanged := localHash != host.SudoBase, remoteHash != host.SudoBase
+	switch {
+	case host.SudoBase == "" && host.SudoPassword != "" && remotePassword == "":
+		dir, why = "push", "sudo password only in the vault"
+	case host.SudoBase == "":
+		dir, why = "pull", "sudo password found on Termix"
+	case localChanged && !remoteChanged:
+		dir, why = "push", "changed in the vault"
+	case !localChanged && remoteChanged:
+		dir, why = "pull", "changed on Termix"
+	default:
+		dir, why = "push", "changed on both sides: vault wins"
+	}
+	switch {
+	case dir == "push" && s.push && host.SudoPassword != "":
+		s.act("sudo password", "update remote", host.Name, why, func() error {
+			remoteHost["sudoPassword"] = host.SudoPassword
+			if err := s.remote.UpdateHost(remoteID, remoteHost); err != nil {
+				return err
 			}
-			rv = v
-		}
-		l, r := hash(h.SudoPassword), hash(rv)
-		if l == r {
-			if h.SudoBase != l {
-				ent := h
-				s.local(func() { ent.SudoBase = l })
-			}
-			continue
-		}
-		var dir, why string
-		switch lc, rc := l != h.SudoBase, r != h.SudoBase; {
-		case h.SudoBase == "" && h.SudoPassword != "" && rv == "":
-			dir, why = "push", "sudo password only in the vault"
-		case h.SudoBase == "":
-			dir, why = "pull", "sudo password found on Termix"
-		case lc && !rc:
-			dir, why = "push", "changed in the vault"
-		case !lc && rc:
-			dir, why = "pull", "changed on Termix"
-		default:
-			dir, why = "push", "changed on both sides: vault wins"
-		}
-		ent := h
-		switch {
-		case dir == "push" && s.push && ent.SudoPassword != "":
-			s.act("sudo password", "update remote", ent.Name, why, func() error {
-				rh["sudoPassword"] = ent.SudoPassword
-				if err := s.r.UpdateHost(rid, rh); err != nil {
-					return err
-				}
-				ent.SudoBase = l
-				s.res.Changed = true
-				return nil
-			})
-		case dir == "pull" && s.pull && rv != "":
-			s.act("sudo password", "update local", ent.Name, why, nil)
-			s.local(func() { ent.SudoPassword, ent.SudoBase = rv, r })
-		}
+			host.SudoBase = localHash
+			s.res.Changed = true
+			return nil
+		})
+	case dir == "pull" && s.pull && remotePassword != "":
+		s.act("sudo password", "update local", host.Name, why, nil)
+		s.local(func() { host.SudoPassword, host.SudoBase = remotePassword, remoteHash })
 	}
 }

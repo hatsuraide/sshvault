@@ -35,19 +35,19 @@ type Settings struct {
 }
 
 func ConfigDir() string {
-	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
-		return filepath.Join(d, "sshvault")
+	if dir := os.Getenv("XDG_CONFIG_HOME"); dir != "" {
+		return filepath.Join(dir, "sshvault")
 	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".config", "sshvault")
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".config", "sshvault")
 }
 
 func DataDir() string {
-	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
-		return filepath.Join(d, "sshvault")
+	if dir := os.Getenv("XDG_DATA_HOME"); dir != "" {
+		return filepath.Join(dir, "sshvault")
 	}
-	h, _ := os.UserHomeDir()
-	return filepath.Join(h, ".local", "share", "sshvault")
+	home, _ := os.UserHomeDir()
+	return filepath.Join(home, ".local", "share", "sshvault")
 }
 
 // PubDir holds the public key files referenced by the generated ssh config.
@@ -56,16 +56,16 @@ func PubDir() string { return filepath.Join(DataDir(), "pub") }
 func Path() string { return filepath.Join(ConfigDir(), "settings.json") }
 
 func Default() Settings {
-	h, _ := os.UserHomeDir()
-	sock := filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "ssh-agent.socket")
+	home, _ := os.UserHomeDir()
+	socket := filepath.Join(os.Getenv("XDG_RUNTIME_DIR"), "ssh-agent.socket")
 	if os.Getenv("XDG_RUNTIME_DIR") == "" {
-		sock = filepath.Join(DataDir(), "agent.sock")
+		socket = filepath.Join(DataDir(), "agent.sock")
 	}
 	return Settings{
 		VaultPath:     filepath.Join(DataDir(), "vault.svlt"),
-		Agent:         Agent{Mode: "own", Socket: sock},
+		Agent:         Agent{Mode: "own", Socket: socket},
 		KeyringUnlock: true,
-		SSHConfigPath: filepath.Join(h, ".ssh", "config.d", "sshvault.conf"),
+		SSHConfigPath: filepath.Join(home, ".ssh", "config.d", "sshvault.conf"),
 		Termix:        Termix{Direction: "two-way", IntervalSeconds: 300},
 		AutoUpdate:    false, // the daemon reports new releases; installing is the user's call
 		SudoCommand:   true,
@@ -80,26 +80,26 @@ func Load() (Settings, error) { return load(true) }
 func LoadFile() (Settings, error) { return load(false) }
 
 func load(applyEnv bool) (Settings, error) {
-	s := Default()
+	loaded := Default()
 	data, err := os.ReadFile(Path())
 	if err != nil && !os.IsNotExist(err) {
-		return s, err
+		return loaded, err
 	}
 	if err == nil {
-		if err := json.Unmarshal(data, &s); err != nil {
-			return s, err
+		if err := json.Unmarshal(data, &loaded); err != nil {
+			return loaded, err
 		}
 	}
 	if !applyEnv {
-		return s, nil
+		return loaded, nil
 	}
-	if v := os.Getenv("SSHVAULT_VAULT"); v != "" {
-		s.VaultPath = v
+	if vaultPath := os.Getenv("SSHVAULT_VAULT"); vaultPath != "" {
+		loaded.VaultPath = vaultPath
 	}
-	if v := os.Getenv("SSHVAULT_SOCKET"); v != "" {
-		s.Agent.Socket = v
+	if socket := os.Getenv("SSHVAULT_SOCKET"); socket != "" {
+		loaded.Agent.Socket = socket
 	}
-	return s, nil
+	return loaded, nil
 }
 
 func (s Settings) Save() error {

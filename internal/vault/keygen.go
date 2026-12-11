@@ -22,8 +22,8 @@ var KeyTypes = []string{"ed25519", "rsa 4096", "rsa 3072", "ecdsa 256", "ecdsa 3
 // DefaultComment is what ssh-keygen puts into a key: user@hostname.
 func DefaultComment() string {
 	name := os.Getenv("USER")
-	if u, err := user.Current(); err == nil && u.Username != "" {
-		name = u.Username
+	if current, err := user.Current(); err == nil && current.Username != "" {
+		name = current.Username
 	}
 	host, _ := os.Hostname()
 	return name + "@" + host
@@ -69,19 +69,19 @@ func GenerateKey(typ, comment, passphrase string) ([]byte, error) {
 }
 
 // normalizeKeyType accepts "rsa-4096", "rsa4096", "RSA" (= rsa 4096), "ecdsa" (= ecdsa 256).
-func normalizeKeyType(t string) string {
-	t = strings.ToLower(strings.TrimSpace(t))
-	t = strings.NewReplacer("-", " ", "_", " ").Replace(t)
-	for _, p := range []string{"rsa", "ecdsa"} {
-		if strings.HasPrefix(t, p) && len(t) > len(p) && t[len(p)] != ' ' {
-			t = p + " " + t[len(p):]
+func normalizeKeyType(keyType string) string {
+	keyType = strings.ToLower(strings.TrimSpace(keyType))
+	keyType = strings.NewReplacer("-", " ", "_", " ").Replace(keyType)
+	for _, family := range []string{"rsa", "ecdsa"} {
+		if strings.HasPrefix(keyType, family) && len(keyType) > len(family) && keyType[len(family)] != ' ' {
+			keyType = family + " " + keyType[len(family):]
 		}
 	}
-	switch t {
+	switch keyType {
 	case "rsa":
 		return "rsa 4096"
 	case "ecdsa":
 		return "ecdsa 256"
 	}
-	return t
+	return keyType
 }

@@ -17,18 +17,18 @@ func init() { vault.WorkFactor = 10 }
 // testCfg points every path into a temp dir and disables keyring/daemon use.
 func testCfg(t *testing.T) settings.Settings {
 	t.Helper()
-	d := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(d, "cfg"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(d, "data"))
-	t.Setenv("HOME", d)
+	dir := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("HOME", dir)
 	t.Setenv("SSHVAULT_PASSPHRASE", "")
 	os.Unsetenv("SSHVAULT_PASSPHRASE")
-	c := settings.Default()
-	c.VaultPath = filepath.Join(d, "vault.svlt")
-	c.KeyringUnlock = false
-	c.Agent.Socket = filepath.Join(d, "nope.sock")
-	c.SSHConfigPath = filepath.Join(d, "ssh", "sshvault.conf")
-	return c
+	cfg := settings.Default()
+	cfg.VaultPath = filepath.Join(dir, "vault.svlt")
+	cfg.KeyringUnlock = false
+	cfg.Agent.Socket = filepath.Join(dir, "nope.sock")
+	cfg.SSHConfigPath = filepath.Join(dir, "ssh", "sshvault.conf")
+	return cfg
 }
 
 func send(m model, msgs ...tea.Msg) model {
@@ -44,9 +44,9 @@ func key(k tea.KeyType) tea.Msg { return tea.KeyMsg{Type: k} }
 
 // fill types each value into consecutive fields (empty = skip) then saves.
 func fill(m model, vals ...string) model {
-	for _, v := range vals {
-		if v != "" {
-			m = send(m, typ(v))
+	for _, view := range vals {
+		if view != "" {
+			m = send(m, typ(view))
 		}
 		m = send(m, key(tea.KeyTab))
 	}
@@ -56,11 +56,11 @@ func fill(m model, vals ...string) model {
 func unlocked(t *testing.T) (model, settings.Settings) {
 	t.Helper()
 	cfg := testCfg(t)
-	st, err := vault.Create(cfg.VaultPath, "pw")
+	store, err := vault.Create(cfg.VaultPath, "pw")
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newModel(cfg, st), cfg
+	return newModel(cfg, store), cfg
 }
 
 func TestWizardCreatesVault(t *testing.T) {
@@ -103,7 +103,7 @@ func TestUnlockWrongThenRight(t *testing.T) {
 	}
 	m.openForm("unlock", unlockForm())
 	m = fill(m, "pw")
-	if m.mode != modeMain || m.st == nil {
+	if m.mode != modeMain || m.store == nil {
 		t.Fatalf("not unlocked: %q", m.err)
 	}
 }
@@ -126,7 +126,7 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 	if m.err != "" || m.form != nil {
 		t.Fatalf("credential: %q", m.err)
 	}
-	c := m.st.Doc.FindKind(vault.KindCredential, "deploy")
+	c := m.store.Doc.FindKind(vault.KindCredential, "deploy")
 	if c == nil || c.PrivateKey == "" || c.PublicKey == "" || c.Username != "root" || c.Folder != "prod" {
 		t.Fatalf("credential not stored right: %+v", c)
 	}
@@ -137,14 +137,14 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 		t.Fatalf("host: %q", m.err)
 	}
 	m = send(m, typ("e")) // pick the credential from the list instead of typing its name
-	m.form.idx = 4
+	m.form.focusIdx = 4
 	m = send(m, key(tea.KeyEnter), key(tea.KeyDown), key(tea.KeyEnter), key(tea.KeyCtrlS))
 	if m.err != "" {
 		t.Fatalf("host: %q", m.err)
 	}
-	h := m.st.Doc.FindKind(vault.KindHost, "web")
-	if h == nil || h.Port != 2222 || h.CredentialID != c.ID {
-		t.Fatalf("host: %+v", h)
+	host := m.store.Doc.FindKind(vault.KindHost, "web")
+	if host == nil || host.Port != 2222 || host.CredentialID != c.ID {
+		t.Fatalf("host: %+v", host)
 	}
 	cfgText, err := os.ReadFile(cfg.SSHConfigPath)
 	if err != nil || !strings.Contains(string(cfgText), "Host web") || !strings.Contains(string(cfgText), "IdentitiesOnly yes") || !strings.Contains(string(cfgText), "User root") {
@@ -165,11 +165,11 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 		t.Fatal("expected a confirmation prompt")
 	}
 	m = send(m, typ("n"))
-	if m.st.Doc.FindKind(vault.KindHost, "web") == nil {
+	if m.store.Doc.FindKind(vault.KindHost, "web") == nil {
 		t.Fatal("cancelled delete removed the host")
 	}
 	m = send(m, typ("d"), typ("y"))
-	if m.st.Doc.FindKind(vault.KindHost, "web") != nil {
+	if m.store.Doc.FindKind(vault.KindHost, "web") != nil {
 		t.Fatal("confirmed delete did not remove the host")
 	}
 	cfgText, _ = os.ReadFile(cfg.SSHConfigPath)
@@ -180,42 +180,42 @@ func TestAddCredentialAndHostThenDelete(t *testing.T) {
 
 func TestExportKeyModes(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "PRIVATE-DATA"})
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "PRIVATE-DATA"})
 	m.tab = tabCreds
 	out := filepath.Join(t.TempDir(), "sub", "exported")
 	m = send(m, typ("x"))
 	if m.formKind != "export" {
 		t.Fatalf("export form not opened: %q", m.err)
 	}
-	m.form.fields[0].in.SetValue(out)
+	m.form.fields[0].input.SetValue(out)
 	m = send(m, key(tea.KeyCtrlS))
-	b, err := os.ReadFile(out)
-	if err != nil || string(b) != "PRIVATE-DATA" {
-		t.Fatalf("export: %v %q", err, b)
+	data, err := os.ReadFile(out)
+	if err != nil || string(data) != "PRIVATE-DATA" {
+		t.Fatalf("export: %v %q", err, data)
 	}
-	if st, _ := os.Stat(out); st.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v", st.Mode())
+	if store, _ := os.Stat(out); store.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v", store.Mode())
 	}
 	// never overwrite
 	m = send(m, typ("x"))
-	m.form.fields[0].in.SetValue(out)
+	m.form.fields[0].input.SetValue(out)
 	m = send(m, key(tea.KeyCtrlS))
 	if !strings.Contains(m.err, "already exists") {
 		t.Fatalf("overwrite allowed: %q", m.err)
 	}
 }
 
-func setField(m model, k, v string) model {
+func setField(m model, k, view string) model {
 	for i := range m.form.fields {
 		if m.form.fields[i].key == k {
 			if m.form.fields[i].choices != nil {
 				for j, c := range m.form.fields[i].choices {
-					if c == v {
-						m.form.fields[i].ci = j
+					if c == view {
+						m.form.fields[i].choice = j
 					}
 				}
 			} else {
-				m.form.fields[i].in.SetValue(v)
+				m.form.fields[i].input.SetValue(view)
 			}
 		}
 	}
@@ -229,9 +229,9 @@ func TestSettingsSave(t *testing.T) {
 	if m.formKind != "settings" {
 		t.Fatal("settings form not opened")
 	}
-	for _, f := range m.form.fields {
-		if strings.HasPrefix(f.key, "t") && f.key != "" && strings.HasPrefix(f.label, "Termix") {
-			t.Fatalf("termix field %q belongs on the Sync tab", f.key)
+	for _, item := range m.form.fields {
+		if strings.HasPrefix(item.key, "t") && item.key != "" && strings.HasPrefix(item.label, "Termix") {
+			t.Fatalf("termix field %q belongs on the Sync tab", item.key)
 		}
 	}
 	if m.form.field("vaultPath") != nil {
@@ -248,9 +248,9 @@ func TestSettingsSave(t *testing.T) {
 	if m.err != "" || m.form != nil {
 		t.Fatalf("save failed: %q", m.err)
 	}
-	b, err := os.ReadFile(settings.Path())
-	if err != nil || !strings.Contains(string(b), `"mode": "both"`) {
-		t.Fatalf("settings.json: %v\n%s", err, b)
+	data, err := os.ReadFile(settings.Path())
+	if err != nil || !strings.Contains(string(data), `"mode": "both"`) {
+		t.Fatalf("settings.json: %v\n%s", err, data)
 	}
 }
 
@@ -280,10 +280,10 @@ func TestTermixConnectionEditedOnSyncTab(t *testing.T) {
 	if m.err != "" || m.form != nil {
 		t.Fatalf("save failed: %q", m.err)
 	}
-	b, _ := os.ReadFile(settings.Path())
-	for _, w := range []string{`"url": "https://termix.example.com"`, `"username": "alice"`, `"direction": "pull"`, `"intervalSeconds": 60`} {
-		if !strings.Contains(string(b), w) {
-			t.Fatalf("missing %s in\n%s", w, b)
+	data, _ := os.ReadFile(settings.Path())
+	for _, want := range []string{`"url": "https://termix.example.com"`, `"username": "alice"`, `"direction": "pull"`, `"intervalSeconds": 60`} {
+		if !strings.Contains(string(data), want) {
+			t.Fatalf("missing %s in\n%s", want, data)
 		}
 	}
 }
@@ -292,23 +292,23 @@ func TestCredentialFormShowsOnlyRelevantFields(t *testing.T) {
 	m, _ := unlocked(t)
 	m.tab = tabCreds
 	m = send(m, typ("a"))
-	v := m.form.view(m.w)
-	if !strings.Contains(v, "Private key") || strings.Contains(v, "Password") || strings.Contains(v, "only for") {
-		t.Fatalf("key type view wrong:\n%s", v)
+	view := m.form.view(m.width)
+	if !strings.Contains(view, "Private key") || strings.Contains(view, "Password") || strings.Contains(view, "only for") {
+		t.Fatalf("key type view wrong:\n%s", view)
 	}
-	m.form.idx = 1 // Type
+	m.form.focusIdx = 1 // Type
 	m = send(m, key(tea.KeyEnter), key(tea.KeyDown), key(tea.KeyEnter))
-	v = m.form.view(m.w)
-	if !strings.Contains(v, "Password") || strings.Contains(v, "Private key") || strings.Contains(v, "passphrase") {
-		t.Fatalf("password type view wrong:\n%s", v)
+	view = m.form.view(m.width)
+	if !strings.Contains(view, "Password") || strings.Contains(view, "Private key") || strings.Contains(view, "passphrase") {
+		t.Fatalf("password type view wrong:\n%s", view)
 	}
 	// editing shows the type (it can be changed) but only the fields of the current one
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x"})
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x"})
 	m.form = nil
 	m = send(m, typ("e"))
-	v = m.form.view(m.w)
-	if !strings.Contains(v, "key ▾") || strings.Contains(v, "Password") {
-		t.Fatalf("edit view wrong:\n%s", v)
+	view = m.form.view(m.width)
+	if !strings.Contains(view, "key ▾") || strings.Contains(view, "Password") {
+		t.Fatalf("edit view wrong:\n%s", view)
 	}
 }
 
@@ -327,14 +327,14 @@ func TestPastedPrivateKey(t *testing.T) {
 	m = setField(m, "name", "pasted")
 	// a terminal paste arrives as one chunk and the input flattens line breaks to spaces
 	m = setField(m, "keyfile", strings.ReplaceAll(strings.TrimSpace(string(raw)), "\n", " "))
-	if v := m.form.view(m.w); strings.Contains(v, "BEGIN") {
-		t.Fatalf("pasted key must be summarized, not dumped:\n%s", v)
+	if view := m.form.view(m.width); strings.Contains(view, "BEGIN") {
+		t.Fatalf("pasted key must be summarized, not dumped:\n%s", view)
 	}
 	m = send(m, key(tea.KeyCtrlS))
 	if m.err != "" {
 		t.Fatalf("paste rejected: %q", m.err)
 	}
-	c := m.st.Doc.FindKind(vault.KindCredential, "pasted")
+	c := m.store.Doc.FindKind(vault.KindCredential, "pasted")
 	if c == nil || c.PublicKey == "" || strings.TrimSpace(c.PrivateKey) != strings.TrimSpace(string(raw)) {
 		t.Fatalf("pasted key not stored faithfully: %+v", c)
 	}
@@ -342,14 +342,14 @@ func TestPastedPrivateKey(t *testing.T) {
 
 func TestHostNeedsHostnameAndSelectsCredential(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "alpha", CredType: vault.CredPassword, Password: "x"})
-	m.st.Doc.Put(&vault.Entry{ID: "j1", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
+	m.store.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "alpha", CredType: vault.CredPassword, Password: "x"})
+	m.store.Doc.Put(&vault.Entry{ID: "j1", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com"})
 	m.tab = tabHosts
 	m = send(m, typ("a"))
-	for _, f := range m.form.fields {
-		if f.key == "cred" || f.key == "jump" {
-			if f.choices == nil || f.choices[0] != none {
-				t.Fatalf("%s must be a selector with %q first: %v", f.key, none, f.choices)
+	for _, item := range m.form.fields {
+		if item.key == "cred" || item.key == "jump" {
+			if item.choices == nil || item.choices[0] != none {
+				t.Fatalf("%s must be a selector with %q first: %v", item.key, none, item.choices)
 			}
 		}
 	}
@@ -362,58 +362,58 @@ func TestHostNeedsHostnameAndSelectsCredential(t *testing.T) {
 	m = setField(m, "cred", "alpha")
 	m = setField(m, "jump", "bastion")
 	m = send(m, key(tea.KeyCtrlS))
-	h := m.st.Doc.FindKind(vault.KindHost, "web")
-	if m.err != "" || h == nil || h.CredentialID != "c1" || h.JumpHost != "j1" {
-		t.Fatalf("host: err=%q %+v", m.err, h)
+	host := m.store.Doc.FindKind(vault.KindHost, "web")
+	if m.err != "" || host == nil || host.CredentialID != "c1" || host.JumpHost != "j1" {
+		t.Fatalf("host: err=%q %+v", m.err, host)
 	}
 }
 
 func TestRevealedKeyKeepsListVisible(t *testing.T) {
 	m, _ := unlocked(t)
 	key := "-----BEGIN OPENSSH PRIVATE KEY-----\n" + strings.Repeat(strings.Repeat("A", 70)+"\n", 40) + "-----END OPENSSH PRIVATE KEY-----\n"
-	m.st.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "first", CredType: vault.CredKey, PrivateKey: key})
-	m.st.Doc.Put(&vault.Entry{ID: "c2", Kind: vault.KindCredential, Name: "second", CredType: vault.CredKey, PrivateKey: key})
+	m.store.Doc.Put(&vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "first", CredType: vault.CredKey, PrivateKey: key})
+	m.store.Doc.Put(&vault.Entry{ID: "c2", Kind: vault.KindCredential, Name: "second", CredType: vault.CredKey, PrivateKey: key})
 	m = send(m, tea.WindowSizeMsg{Width: 100, Height: 30})
 	m.tab = tabCreds
 	m = send(m, typ("v"))
-	v := m.View()
-	if !strings.Contains(v, "first") || !strings.Contains(v, "second") || !strings.Contains(v, "BEGIN OPENSSH") || !strings.Contains(v, "END OPENSSH") {
-		t.Fatalf("list or key ends missing:\n%s", v)
+	view := m.View()
+	if !strings.Contains(view, "first") || !strings.Contains(view, "second") || !strings.Contains(view, "BEGIN OPENSSH") || !strings.Contains(view, "END OPENSSH") {
+		t.Fatalf("list or key ends missing:\n%s", view)
 	}
-	if n := strings.Count(v, "\n"); n > 30 {
-		t.Fatalf("view is %d lines, taller than the 30-line screen", n)
+	if lines := strings.Count(view, "\n"); lines > 30 {
+		t.Fatalf("view is %d lines, taller than the 30-line screen", lines)
 	}
 }
 
 func TestViewsRenderAtAllSizes(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "SECRET", PublicKey: "ssh-ed25519 AAAA"})
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "h", CredentialID: "c", Patterns: []string{"*.lan"}})
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "SECRET", PublicKey: "ssh-ed25519 AAAA"})
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "h", CredentialID: "c", Patterns: []string{"*.lan"}})
 	for _, sz := range [][2]int{{20, 8}, {80, 24}, {200, 60}} {
-		mm := send(m, tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
-		for tb := tabStatus; tb <= tabSync; tb++ {
-			mm.tab = tb
-			v := mm.View()
-			if !strings.Contains(v, "Status") && sz[0] > 20 {
+		sized := send(m, tea.WindowSizeMsg{Width: sz[0], Height: sz[1]})
+		for tabIdx := tabStatus; tabIdx <= tabSync; tabIdx++ {
+			sized.tab = tabIdx
+			view := sized.View()
+			if !strings.Contains(view, "Status") && sz[0] > 20 {
 				t.Fatalf("tab bar missing at %v", sz)
 			}
-			if tb == tabCreds && strings.Contains(v, "SECRET") {
+			if tabIdx == tabCreds && strings.Contains(view, "SECRET") {
 				t.Fatal("secret shown without reveal")
 			}
 		}
 	}
-	mm := m
-	mm.tab = tabCreds
-	mm = send(mm, typ("v"))
-	if !strings.Contains(mm.View(), "SECRET") {
+	sized := m
+	sized.tab = tabCreds
+	sized = send(sized, typ("v"))
+	if !strings.Contains(sized.View(), "SECRET") {
 		t.Fatal("v should reveal secrets")
 	}
 }
 
 func TestFilterAndNavigation(t *testing.T) {
 	m, _ := unlocked(t)
-	for _, n := range []string{"alpha", "beta", "gamma"} {
-		m.st.Doc.Put(&vault.Entry{ID: n, Kind: vault.KindHost, Name: n, Hostname: n + ".lan"})
+	for _, lines := range []string{"alpha", "beta", "gamma"} {
+		m.store.Doc.Put(&vault.Entry{ID: lines, Kind: vault.KindHost, Name: lines, Hostname: lines + ".lan"})
 	}
 	m.tab = tabHosts
 	m = send(m, typ("j"), typ("j"), typ("j")) // clamps at last
@@ -428,24 +428,24 @@ func TestFilterAndNavigation(t *testing.T) {
 
 func TestSudoPasswordBelongsToTheHost(t *testing.T) {
 	m, _ := unlocked(t)
-	m.st.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x", Password: "legacy-login"})
-	m.st.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c"})
+	m.store.Doc.Put(&vault.Entry{ID: "c", Kind: vault.KindCredential, Name: "k", CredType: vault.CredKey, PrivateKey: "x", Password: "legacy-login"})
+	m.store.Doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c"})
 	m.tab = tabCreds
 	m = send(m, typ("e"))
-	if v := m.form.view(m.w); strings.Contains(v, "Sudo") || strings.Contains(v, "\nPassword") {
-		t.Fatalf("a key credential offers neither sudo nor login password:\n%s", v)
+	if view := m.form.view(m.width); strings.Contains(view, "Sudo") || strings.Contains(view, "\nPassword") {
+		t.Fatalf("a key credential offers neither sudo nor login password:\n%s", view)
 	}
 	m = send(m, key(tea.KeyEsc), typ("2"), typ("e"))
-	if !strings.Contains(m.form.view(m.w), "Sudo password") {
-		t.Fatalf("host form lacks the sudo password:\n%s", m.form.view(m.w))
+	if !strings.Contains(m.form.view(m.width), "Sudo password") {
+		t.Fatalf("host form lacks the sudo password:\n%s", m.form.view(m.width))
 	}
 	m = setField(m, "sudo", "new-sudo")
 	m = send(m, key(tea.KeyCtrlS))
-	if got := m.st.Doc.Get("h").SudoPassword; m.err != "" || got != "new-sudo" {
+	if got := m.store.Doc.Get("h").SudoPassword; m.err != "" || got != "new-sudo" {
 		t.Fatalf("sudo not saved: %q %q", got, m.err)
 	}
 	m = send(m, typ("e"), key(tea.KeyCtrlS)) // saving again without typing keeps it
-	if m.st.Doc.Get("h").SudoPassword != "new-sudo" {
+	if m.store.Doc.Get("h").SudoPassword != "new-sudo" {
 		t.Fatal("empty field must keep the current sudo password")
 	}
 	if strings.Contains(m.View(), "new-sudo") {

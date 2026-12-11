@@ -12,14 +12,14 @@ import (
 
 func isolate(t *testing.T) settings.Settings {
 	t.Helper()
-	d := t.TempDir()
-	t.Setenv("HOME", d)
-	t.Setenv("XDG_CONFIG_HOME", filepath.Join(d, "cfg"))
-	t.Setenv("XDG_DATA_HOME", filepath.Join(d, "data"))
-	t.Setenv("XDG_RUNTIME_DIR", d)
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(dir, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", dir)
 	t.Setenv("SSHVAULT_PASSPHRASE", "pw")
-	os.MkdirAll(filepath.Join(d, "cfg", "sshvault"), 0o700)
-	os.WriteFile(filepath.Join(d, "cfg", "sshvault", "settings.json"), []byte(`{"keyringUnlock":false}`), 0o600)
+	os.MkdirAll(filepath.Join(dir, "cfg", "sshvault"), 0o700)
+	os.WriteFile(filepath.Join(dir, "cfg", "sshvault", "settings.json"), []byte(`{"keyringUnlock":false}`), 0o600)
 	vault.WorkFactor = 10
 	cfg, err := settings.Load()
 	if err != nil {
@@ -43,14 +43,14 @@ func withStdin(t *testing.T, text string) {
 
 func TestAddPasswordSameNameUpdates(t *testing.T) {
 	cfg := isolate(t)
-	for _, pw := range []string{"first\n", "second\n"} {
-		withStdin(t, pw)
+	for _, password := range []string{"first\n", "second\n"} {
+		withStdin(t, password)
 		if err := dispatch("add-password", []string{"dbpw", "--user", "admin"}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	st, _ := vault.Open(cfg.VaultPath, "pw")
-	live := st.Doc.Live(vault.KindCredential)
+	store, _ := vault.Open(cfg.VaultPath, "pw")
+	live := store.Doc.Live(vault.KindCredential)
 	if len(live) != 1 || live[0].Password != "second" {
 		t.Fatalf("want one updated credential, got %d: %+v", len(live), live)
 	}
@@ -65,9 +65,9 @@ func TestAddHostRejectsUnsafeValues(t *testing.T) {
 		{"h", "ok.example.com", "--user", "root;id"},
 		{"h", "ok.example.com", "--pattern", "*.lan\nMatch all"},
 	}
-	for _, c := range cases {
-		if err := dispatch("add-host", c); err == nil {
-			t.Errorf("accepted unsafe input %q", c)
+	for _, args := range cases {
+		if err := dispatch("add-host", args); err == nil {
+			t.Errorf("accepted unsafe input %q", args)
 		}
 	}
 	if err := dispatch("add-host", []string{"fine", "ok.example.com", "--user", "root", "--pattern", "*.lan"}); err != nil {
@@ -83,11 +83,11 @@ func TestRemovingCredentialClearsHostReference(t *testing.T) {
 	if err := dispatch("rm", []string{"cred"}); err != nil {
 		t.Fatal(err)
 	}
-	st, _ := vault.Open(cfg.VaultPath, "pw")
-	if h := st.Doc.FindKind(vault.KindHost, "web"); h == nil || h.CredentialID != "" {
-		t.Fatalf("host still references the deleted credential: %+v", h)
+	store, _ := vault.Open(cfg.VaultPath, "pw")
+	if host := store.Doc.FindKind(vault.KindHost, "web"); host == nil || host.CredentialID != "" {
+		t.Fatalf("host still references the deleted credential: %+v", host)
 	}
-	if b, _ := os.ReadFile(cfg.SSHConfigPath); !strings.Contains(string(b), "Host web") {
+	if out, _ := os.ReadFile(cfg.SSHConfigPath); !strings.Contains(string(out), "Host web") {
 		t.Fatal("ssh config not regenerated")
 	}
 }
@@ -100,34 +100,34 @@ func TestGenKey(t *testing.T) {
 	if err := dispatch("gen-key", []string{"deploy"}); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("existing name must need --force: %v", err)
 	}
-	st, _ := vault.Open(cfg.VaultPath, "pw")
-	e := st.Doc.FindKind(vault.KindCredential, "deploy")
-	if e == nil || !strings.HasPrefix(e.PublicKey, "ssh-rsa ") || !strings.HasSuffix(e.PublicKey, " ci@box") || e.Username != "root" || e.PrivateKey == "" {
-		t.Fatalf("generated: %+v", e)
+	store, _ := vault.Open(cfg.VaultPath, "pw")
+	entry := store.Doc.FindKind(vault.KindCredential, "deploy")
+	if entry == nil || !strings.HasPrefix(entry.PublicKey, "ssh-rsa ") || !strings.HasSuffix(entry.PublicKey, " ci@box") || entry.Username != "root" || entry.PrivateKey == "" {
+		t.Fatalf("generated: %+v", entry)
 	}
-	old := e.PublicKey
+	old := entry.PublicKey
 	if err := dispatch("gen-key", []string{"deploy", "--force"}); err != nil {
 		t.Fatal(err)
 	}
-	st, _ = vault.Open(cfg.VaultPath, "pw")
-	if e := st.Doc.FindKind(vault.KindCredential, "deploy"); e.PublicKey == old || !strings.HasPrefix(e.PublicKey, "ssh-ed25519 ") || e.Username != "root" {
-		t.Fatalf("--force must replace the key and keep the rest: %+v", e)
+	store, _ = vault.Open(cfg.VaultPath, "pw")
+	if entry := store.Doc.FindKind(vault.KindCredential, "deploy"); entry.PublicKey == old || !strings.HasPrefix(entry.PublicKey, "ssh-ed25519 ") || entry.Username != "root" {
+		t.Fatalf("--force must replace the key and keep the rest: %+v", entry)
 	}
 }
 
 // Every dispatched command is documented, and no help line is wider than 80 columns.
 func TestHelpCoversCommandsAndFits(t *testing.T) {
-	var b strings.Builder
-	printOverview(&b)
-	for _, c := range commands {
-		printCommand(&b, &c)
-		if !strings.Contains(b.String(), "  "+c.name) {
-			t.Errorf("%s missing from the overview", c.name)
+	var out strings.Builder
+	printOverview(&out)
+	for _, command := range commands {
+		printCommand(&out, &command)
+		if !strings.Contains(out.String(), "  "+command.name) {
+			t.Errorf("%s missing from the overview", command.name)
 		}
 	}
-	for _, ln := range strings.Split(b.String(), "\n") {
-		if len([]rune(ln)) > 80 {
-			t.Errorf("line wider than 80: %q", ln)
+	for _, line := range strings.Split(out.String(), "\n") {
+		if len([]rune(line)) > 80 {
+			t.Errorf("line wider than 80: %q", line)
 		}
 	}
 	isolate(t)
@@ -137,7 +137,7 @@ func TestHelpCoversCommandsAndFits(t *testing.T) {
 			t.Errorf("%s without arguments: %v", name, err)
 		}
 	}
-	if err := runHelp(&b, []string{"nope"}); err == nil {
+	if err := runHelp(&out, []string{"nope"}); err == nil {
 		t.Error("help for an unknown command must fail")
 	}
 }
@@ -168,21 +168,21 @@ func TestCLICredentialTypeChange(t *testing.T) {
 	if err := dispatch("add-password", []string{"c", "--force"}); err != nil {
 		t.Fatal(err)
 	}
-	st, _ := vault.Open(cfg.VaultPath, "pw")
-	if e := st.Doc.FindKind(vault.KindCredential, "c"); e.CredType != vault.CredPassword || e.PrivateKey != "" || e.Password != "pw" {
-		t.Fatalf("after --force: %+v", e)
+	store, _ := vault.Open(cfg.VaultPath, "pw")
+	if entry := store.Doc.FindKind(vault.KindCredential, "c"); entry.CredType != vault.CredPassword || entry.PrivateKey != "" || entry.Password != "pw" {
+		t.Fatalf("after --force: %+v", entry)
 	}
 	key, _ := vault.GenerateKey("ed25519", "", "")
-	kf := filepath.Join(t.TempDir(), "k")
-	os.WriteFile(kf, key, 0o600)
-	if err := dispatch("add-key", []string{"c", kf}); err == nil || !strings.Contains(err.Error(), "--force") {
+	keyFile := filepath.Join(t.TempDir(), "k")
+	os.WriteFile(keyFile, key, 0o600)
+	if err := dispatch("add-key", []string{"c", keyFile}); err == nil || !strings.Contains(err.Error(), "--force") {
 		t.Fatalf("password -> key needs --force: %v", err)
 	}
-	if err := dispatch("add-key", []string{"c", kf, "--force"}); err != nil {
+	if err := dispatch("add-key", []string{"c", keyFile, "--force"}); err != nil {
 		t.Fatal(err)
 	}
-	st, _ = vault.Open(cfg.VaultPath, "pw")
-	if e := st.Doc.FindKind(vault.KindCredential, "c"); e.CredType != vault.CredKey || e.Password != "" || e.PrivateKey == "" {
-		t.Fatalf("after add-key --force: %+v", e)
+	store, _ = vault.Open(cfg.VaultPath, "pw")
+	if entry := store.Doc.FindKind(vault.KindCredential, "c"); entry.CredType != vault.CredKey || entry.Password != "" || entry.PrivateKey == "" {
+		t.Fatalf("after add-key --force: %+v", entry)
 	}
 }

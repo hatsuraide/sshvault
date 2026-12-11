@@ -20,12 +20,12 @@ type updateDoneMsg struct {
 var installUpdate = func(current string) (string, bool, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	r, newer, err := update.Check(ctx, current)
+	release, newer, err := update.Check(ctx, current)
 	if err != nil || !newer {
 		return "", false, err
 	}
-	res, err := app.InstallUpdate(ctx, r, current)
-	return r.Version, res.Restarted, err
+	result, err := app.InstallUpdate(ctx, release, current)
+	return release.Version, result.Restarted, err
 }
 
 // updateAvailable is the newer release the daemon reported, if any.
@@ -37,15 +37,15 @@ func (m model) updateAvailable() string {
 }
 
 func (m model) startUpdate() (tea.Model, tea.Cmd) {
-	v := m.updateAvailable()
-	if v == "" || m.updating {
+	available := m.updateAvailable()
+	if available == "" || m.updating {
 		return m, nil
 	}
 	m.updating = true
-	m.notice = "installing " + v + "..."
+	m.notice = "installing " + available + "..."
 	return m, func() tea.Msg {
-		ver, restarted, err := installUpdate(Version)
-		return updateDoneMsg{ver, restarted, err}
+		installed, restarted, err := installUpdate(Version)
+		return updateDoneMsg{installed, restarted, err}
 	}
 }
 

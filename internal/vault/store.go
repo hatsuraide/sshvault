@@ -21,25 +21,25 @@ var WorkFactor = 18
 var ErrWrongPassphrase = errors.New("wrong passphrase or corrupt vault")
 
 // Encrypt serialises and encrypts a document with an age scrypt passphrase.
-func Encrypt(d *Document, passphrase string) ([]byte, error) {
-	rcp, err := age.NewScryptRecipient(passphrase)
+func Encrypt(doc *Document, passphrase string) ([]byte, error) {
+	recipient, err := age.NewScryptRecipient(passphrase)
 	if err != nil {
 		return nil, err
 	}
-	rcp.SetWorkFactor(WorkFactor)
-	plain, err := json.Marshal(d)
+	recipient.SetWorkFactor(WorkFactor)
+	plain, err := json.Marshal(doc)
 	if err != nil {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	w, err := age.Encrypt(&buf, rcp)
+	encrypter, err := age.Encrypt(&buf, recipient)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := w.Write(plain); err != nil {
+	if _, err := encrypter.Write(plain); err != nil {
 		return nil, err
 	}
-	if err := w.Close(); err != nil {
+	if err := encrypter.Close(); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil
@@ -47,27 +47,27 @@ func Encrypt(d *Document, passphrase string) ([]byte, error) {
 
 // Decrypt reverses Encrypt.
 func Decrypt(data []byte, passphrase string) (*Document, error) {
-	id, err := age.NewScryptIdentity(passphrase)
+	identity, err := age.NewScryptIdentity(passphrase)
 	if err != nil {
 		return nil, err
 	}
-	id.SetMaxWorkFactor(WorkFactor + 1) // refuse planted files that would cost GiBs of RAM
-	r, err := age.Decrypt(bytes.NewReader(data), id)
+	identity.SetMaxWorkFactor(WorkFactor + 1) // refuse planted files that would cost GiBs of RAM
+	decrypted, err := age.Decrypt(bytes.NewReader(data), identity)
 	if err != nil {
 		return nil, ErrWrongPassphrase
 	}
-	plain, err := io.ReadAll(r)
+	plain, err := io.ReadAll(decrypted)
 	if err != nil {
 		return nil, ErrWrongPassphrase
 	}
-	d := NewDocument()
-	if err := json.Unmarshal(plain, d); err != nil {
+	doc := NewDocument()
+	if err := json.Unmarshal(plain, doc); err != nil {
 		return nil, fmt.Errorf("vault content: %w", err)
 	}
-	if d.Version > FormatVersion {
-		return nil, fmt.Errorf("vault format v%d is newer than this sshvault (v%d)", d.Version, FormatVersion)
+	if doc.Version > FormatVersion {
+		return nil, fmt.Errorf("vault format v%d is newer than this sshvault (v%d)", doc.Version, FormatVersion)
 	}
-	return d, nil
+	return doc, nil
 }
 
 // Store is a vault bound to a file path and an unlocked passphrase.
@@ -82,8 +82,8 @@ func Create(path, passphrase string) (*Store, error) {
 	if _, err := os.Stat(path); err == nil {
 		return nil, fmt.Errorf("vault already exists: %s", path)
 	}
-	s := &Store{Path: path, Passphrase: passphrase, Doc: NewDocument()}
-	return s, s.Save()
+	store := &Store{Path: path, Passphrase: passphrase, Doc: NewDocument()}
+	return store, store.Save()
 }
 
 // Open decrypts the vault at path and merges any sync-conflict
@@ -97,36 +97,33 @@ func Open(path, passphrase string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{Path: path, Passphrase: passphrase, Doc: doc}
+	store := &Store{Path: path, Passphrase: passphrase, Doc: doc}
 
-	conflicts := ConflictedCopies(path)
-	merged := false
-	var used []string
-	for _, c := range conflicts {
-		cd, err := os.ReadFile(c)
+	var merged []string
+	for _, copyPath := range ConflictedCopies(path) {
+		copyData, err := os.ReadFile(copyPath)
 		if err != nil {
 			continue
 		}
-		other, err := Decrypt(cd, passphrase)
+		other, err := Decrypt(copyData, passphrase)
 		if err != nil {
 			continue // different passphrase or garbage: leave it alone
 		}
-		s.Doc.Merge(other)
-		used = append(used, c)
-		merged = true
+		store.Doc.Merge(other)
+		merged = append(merged, copyPath)
 	}
-	if merged {
-		if err := s.Save(); err != nil {
+	if len(merged) > 0 {
+		if err := store.Save(); err != nil {
 			return nil, err
 		}
-		for _, c := range used {
-			os.Remove(c)
+		for _, copyPath := range merged {
+			os.Remove(copyPath)
 		}
 	}
-	return s, nil
+	return store, nil
 }
 
-var conflictMid = regexp.MustCompile(`^( \(.*conflicted copy.*\)|\.sync-conflict-[0-9A-Za-z-]+)$`)
+var conflictInfix = regexp.MustCompile(`^( \(.*conflicted copy.*\)|\.sync-conflict-[0-9A-Za-z-]+)$`)
 
 // ConflictedCopies finds sibling files that are sync-conflict copies of this
 // vault: "vault (conflicted copy 2026-12-10).svlt" (Nextcloud, Dropbox) or
@@ -136,18 +133,18 @@ func ConflictedCopies(path string) []string {
 	dir, base := filepath.Split(path)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
-	ents, err := os.ReadDir(filepath.Clean(dir + "."))
+	dirEntries, err := os.ReadDir(filepath.Clean(dir + "."))
 	if err != nil {
 		return nil
 	}
 	var out []string
-	for _, e := range ents {
-		n := e.Name()
-		if n == base || !e.Type().IsRegular() || !strings.HasPrefix(n, stem) || !strings.HasSuffix(n, ext) {
+	for _, dirEntry := range dirEntries {
+		name := dirEntry.Name()
+		if name == base || !dirEntry.Type().IsRegular() || !strings.HasPrefix(name, stem) || !strings.HasSuffix(name, ext) {
 			continue
 		}
-		if conflictMid.MatchString(n[len(stem) : len(n)-len(ext)]) {
-			out = append(out, filepath.Join(filepath.Dir(path), n))
+		if conflictInfix.MatchString(name[len(stem) : len(name)-len(ext)]) {
+			out = append(out, filepath.Join(filepath.Dir(path), name))
 		}
 	}
 	return out
@@ -181,15 +178,15 @@ func lockFile(path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		f.Close()
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != nil {
+		file.Close()
 		return nil, err
 	}
-	return func() { syscall.Flock(int(f.Fd()), syscall.LOCK_UN); f.Close() }, nil
+	return func() { syscall.Flock(int(file.Fd()), syscall.LOCK_UN); file.Close() }, nil
 }
 
 // Save merges whatever is on disk into the in-memory document (so edits made

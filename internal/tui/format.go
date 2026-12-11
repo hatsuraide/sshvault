@@ -2,60 +2,60 @@ package tui
 
 import (
 	"fmt"
-
-	"github.com/charmbracelet/lipgloss"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/charmbracelet/lipgloss"
 )
 
 // tildify shortens a path inside the home directory to ~/...
-func tildify(p string) string {
-	h, err := os.UserHomeDir()
-	if err != nil || h == "" || p == "" {
-		return p
+func tildify(path string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" || path == "" {
+		return path
 	}
-	h = filepath.Clean(h)
-	if p == h {
+	home = filepath.Clean(home)
+	if path == home {
 		return "~"
 	}
-	if strings.HasPrefix(p, h+string(filepath.Separator)) {
-		return "~" + p[len(h):]
+	if strings.HasPrefix(path, home+string(filepath.Separator)) {
+		return "~" + path[len(home):]
 	}
-	return p
+	return path
 }
 
 // humanTime renders an RFC 3339 timestamp relative to now: "just now",
 // "4 min ago (20:58)", "yesterday 20:58", "3 Dec 20:58".
-func humanTime(s string, now time.Time) string {
-	t, err := time.Parse(time.RFC3339, s)
+func humanTime(timestamp string, now time.Time) string {
+	when, err := time.Parse(time.RFC3339, timestamp)
 	if err != nil {
-		return s
+		return timestamp
 	}
-	t = t.In(now.Location())
-	clock := t.Format("15:04")
-	d := now.Sub(t)
-	y1, m1, d1 := now.Date()
-	y2, m2, d2 := t.Date()
-	sameDay := y1 == y2 && m1 == m2 && d1 == d2
+	when = when.In(now.Location())
+	clock := when.Format("15:04")
+	ago := now.Sub(when)
+	nowYear, nowMonth, nowDay := now.Date()
+	year, month, day := when.Date()
+	sameDay := nowYear == year && nowMonth == month && nowDay == day
 	switch {
-	case d < 0:
-		return t.Format("2 Jan 15:04")
-	case d < 30*time.Second:
+	case ago < 0:
+		return when.Format("2 Jan 15:04")
+	case ago < 30*time.Second:
 		return "just now"
-	case d < time.Minute:
-		return fmt.Sprintf("%d s ago", int(d.Seconds()))
-	case d < time.Hour:
-		return fmt.Sprintf("%d min ago (%s)", int(d.Minutes()), clock)
+	case ago < time.Minute:
+		return fmt.Sprintf("%d s ago", int(ago.Seconds()))
+	case ago < time.Hour:
+		return fmt.Sprintf("%d min ago (%s)", int(ago.Minutes()), clock)
 	case sameDay:
-		return fmt.Sprintf("%d h ago (%s)", int(d.Hours()), clock)
-	case now.AddDate(0, 0, -1).Format("2006-01-02") == t.Format("2006-01-02"):
+		return fmt.Sprintf("%d h ago (%s)", int(ago.Hours()), clock)
+	case now.AddDate(0, 0, -1).Format("2006-01-02") == when.Format("2006-01-02"):
 		return "yesterday " + clock
-	case y1 == y2:
-		return t.Format("2 Jan 15:04")
+	case nowYear == year:
+		return when.Format("2 Jan 15:04")
 	}
-	return t.Format("2 Jan 2006 15:04")
+	return when.Format("2 Jan 2006 15:04")
 }
 
 func humanSize(n int64) string {
@@ -71,27 +71,27 @@ func humanSize(n int64) string {
 // sshConfigIncluded reports whether ~/.ssh/config has an Include line that
 // matches the generated file (patterns, ~ and paths relative to ~/.ssh).
 func sshConfigIncluded(generated string) bool {
-	h, err := os.UserHomeDir()
+	home, err := os.UserHomeDir()
 	if err != nil {
 		return false
 	}
-	data, err := os.ReadFile(filepath.Join(h, ".ssh", "config"))
+	data, err := os.ReadFile(filepath.Join(home, ".ssh", "config"))
 	if err != nil {
 		return false
 	}
-	for _, ln := range strings.Split(string(data), "\n") {
-		f := strings.Fields(ln)
-		if len(f) < 2 || !strings.EqualFold(f[0], "include") {
+	for _, line := range strings.Split(string(data), "\n") {
+		words := strings.Fields(line)
+		if len(words) < 2 || !strings.EqualFold(words[0], "include") {
 			continue
 		}
-		for _, pat := range f[1:] {
-			pat = strings.Trim(pat, `"`)
-			if strings.HasPrefix(pat, "~/") {
-				pat = filepath.Join(h, pat[2:])
-			} else if !filepath.IsAbs(pat) {
-				pat = filepath.Join(h, ".ssh", pat)
+		for _, pattern := range words[1:] {
+			pattern = strings.Trim(pattern, `"`)
+			if strings.HasPrefix(pattern, "~/") {
+				pattern = filepath.Join(home, pattern[2:])
+			} else if !filepath.IsAbs(pattern) {
+				pattern = filepath.Join(home, ".ssh", pattern)
 			}
-			if ok, _ := filepath.Match(pat, generated); ok {
+			if ok, _ := filepath.Match(pattern, generated); ok {
 				return true
 			}
 		}
@@ -102,20 +102,20 @@ func sshConfigIncluded(generated string) bool {
 // hang wraps text to width with prefix on the first line and the following
 // lines indented below it (by extra more columns, for text that sits after a
 // label printed by the caller).
-func hang(prefix, text string, width int, st lipgloss.Style, extra ...int) string {
-	ind := lipgloss.Width(prefix)
+func hang(prefix, text string, width int, style lipgloss.Style, extra ...int) string {
+	prefixWidth := lipgloss.Width(prefix)
 	lead := 0
 	if len(extra) > 0 {
 		lead = extra[0]
 	}
-	w := max(20, width-ind-lead-1)
-	lines := strings.Split(lipgloss.NewStyle().Width(w).Render(text), "\n")
-	for i, ln := range lines {
-		ln = strings.TrimRight(ln, " ")
+	wrapWidth := max(20, width-prefixWidth-lead-1)
+	lines := strings.Split(lipgloss.NewStyle().Width(wrapWidth).Render(text), "\n")
+	for i, line := range lines {
+		line = strings.TrimRight(line, " ")
 		if i == 0 {
-			lines[i] = st.Render(prefix + ln)
+			lines[i] = style.Render(prefix + line)
 		} else {
-			lines[i] = strings.Repeat(" ", ind+lead) + st.Render(ln)
+			lines[i] = strings.Repeat(" ", prefixWidth+lead) + style.Render(line)
 		}
 	}
 	return strings.Join(lines, "\n")

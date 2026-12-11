@@ -23,36 +23,36 @@ func newFake() *fake {
 }
 func stamp() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 func (f *fake) ListCredentials() ([]Obj, error) {
-	var o []Obj
-	for _, c := range f.creds {
-		o = append(o, c)
+	var out []Obj
+	for _, cred := range f.creds {
+		out = append(out, cred)
 	}
-	return o, nil
+	return out, nil
 }
 func (f *fake) GetCredential(id int) (Obj, error) { return f.creds[id], nil }
-func (f *fake) CreateCredential(b map[string]any) (Obj, error) {
+func (f *fake) CreateCredential(body map[string]any) (Obj, error) {
 	id := f.next
 	f.next++
-	c := Obj{"id": float64(id), "updatedAt": stamp()}
-	for k, v := range b {
-		c[k] = v
+	cred := Obj{"id": float64(id), "updatedAt": stamp()}
+	for key, value := range body {
+		cred[key] = value
 	}
-	if k, ok := b["key"].(string); ok {
-		f.keys[id] = k
-		pub, _ := vault.PublicFromPrivate([]byte(k), "")
-		c["publicKey"] = pub
-		delete(c, "key")
+	if key, ok := body["key"].(string); ok {
+		f.keys[id] = key
+		pub, _ := vault.PublicFromPrivate([]byte(key), "")
+		cred["publicKey"] = pub
+		delete(cred, "key")
 	}
-	f.creds[id] = c
-	return c, nil
+	f.creds[id] = cred
+	return cred, nil
 }
-func (f *fake) UpdateCredential(id int, b map[string]any) error {
-	for k, v := range b {
-		f.creds[id][k] = v
+func (f *fake) UpdateCredential(id int, body map[string]any) error {
+	for key, value := range body {
+		f.creds[id][key] = value
 	}
-	if k, ok := b["key"].(string); ok { // like Termix: the key is stored, only its public half is listed
-		f.keys[id] = k
-		pub, _ := vault.PublicFromPrivate([]byte(k), "")
+	if key, ok := body["key"].(string); ok { // like Termix: the key is stored, only its public half is listed
+		f.keys[id] = key
+		pub, _ := vault.PublicFromPrivate([]byte(key), "")
 		f.creds[id]["publicKey"] = pub
 		delete(f.creds[id], "key")
 	}
@@ -61,33 +61,37 @@ func (f *fake) UpdateCredential(id int, b map[string]any) error {
 }
 func (f *fake) DeleteCredential(id int) error { delete(f.creds, id); return nil }
 func (f *fake) ListHosts() ([]Obj, error) {
-	var o []Obj
-	for _, h := range f.hosts {
-		o = append(o, h)
+	var out []Obj
+	for _, host := range f.hosts {
+		out = append(out, host)
 	}
-	return o, nil
+	return out, nil
 }
-func (f *fake) CreateHost(b map[string]any) (Obj, error) {
+func (f *fake) CreateHost(body map[string]any) (Obj, error) {
 	id := f.next
 	f.next++
-	h := Obj{"id": float64(id), "updatedAt": stamp(), "pin": true}
-	for k, v := range b {
-		h[k] = v
+	host := Obj{"id": float64(id), "updatedAt": stamp(), "pin": true}
+	for key, value := range body {
+		host[key] = value
 	}
-	f.hosts[id] = h
-	return h, nil
+	f.hosts[id] = host
+	return host, nil
 }
-func (f *fake) UpdateHost(id int, h Obj) error { h["updatedAt"] = stamp(); f.hosts[id] = h; return nil }
-func (f *fake) DeleteHost(id int) error        { delete(f.hosts, id); return nil }
+func (f *fake) UpdateHost(id int, host Obj) error {
+	host["updatedAt"] = stamp()
+	f.hosts[id] = host
+	return nil
+}
+func (f *fake) DeleteHost(id int) error { delete(f.hosts, id); return nil }
 func (f *fake) RevealHostSecret(id int, field string) (string, error) {
-	h := f.hosts[id]
-	if h.Str("authType") == "credential" && field == "key" {
-		if k := f.keys[h.Int("credentialId")]; k != "" {
-			return k, nil
+	host := f.hosts[id]
+	if host.Str("authType") == "credential" && field == "key" {
+		if key := f.keys[host.Int("credentialId")]; key != "" {
+			return key, nil
 		}
 	}
-	if v := f.secrets[id][field]; v != "" {
-		return v, nil
+	if value := f.secrets[id][field]; value != "" {
+		return value, nil
 	}
 	return "", errors.New("none")
 }
@@ -98,156 +102,156 @@ func genKey(t *testing.T) string {
 	if out, err := exec.Command("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", dir+"/k").CombinedOutput(); err != nil {
 		t.Skipf("ssh-keygen: %v %s", err, out)
 	}
-	b, _ := exec.Command("cat", dir+"/k").Output()
-	return string(b)
+	key, _ := exec.Command("cat", dir+"/k").Output()
+	return string(key)
 }
 
-func run(t *testing.T, d *vault.Document, f *fake, o Options) *Result {
+func run(t *testing.T, doc *vault.Document, remote *fake, opts Options) *Result {
 	t.Helper()
-	r, err := Sync(d, f, o)
-	if err != nil || len(r.Errors) > 0 {
-		t.Fatalf("sync: %v %v", err, r.Errors)
+	res, err := Sync(doc, remote, opts)
+	if err != nil || len(res.Errors) > 0 {
+		t.Fatalf("sync: %v %v", err, res.Errors)
 	}
 	time.Sleep(3 * time.Millisecond)
-	return r
+	return res
 }
 
-func verbs(r *Result) string {
-	var s []string
-	for _, a := range r.Actions {
-		s = append(s, a.Verb+":"+a.Name)
+func verbs(res *Result) string {
+	var parts []string
+	for _, a := range res.Actions {
+		parts = append(parts, a.Verb+":"+a.Name)
 	}
-	return strings.Join(s, ",")
+	return strings.Join(parts, ",")
 }
 
 func setup(t *testing.T) (*vault.Document, *fake) {
-	d := vault.NewDocument()
+	doc := vault.NewDocument()
 	key := genKey(t)
-	c, _ := d.UpsertKey("deploy", []byte(key), "", false)
-	c.Username = "root"
-	d.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: c.ID, Folder: "prod", Tags: []string{"b", "a"}})
-	d.Put(&vault.Entry{ID: "h0", Kind: vault.KindHost, Name: "pat", Patterns: []string{"*.lan"}}) // never pushed
-	return d, newFake()
+	cred, _ := doc.UpsertKey("deploy", []byte(key), "", false)
+	cred.Username = "root"
+	doc.Put(&vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", Port: 2222, CredentialID: cred.ID, Folder: "prod", Tags: []string{"b", "a"}})
+	doc.Put(&vault.Entry{ID: "h0", Kind: vault.KindHost, Name: "pat", Patterns: []string{"*.lan"}}) // never pushed
+	return doc, newFake()
 }
 
 func TestPushIdempotentAndDryRun(t *testing.T) {
-	d, f := setup(t)
-	dr := run(t, d, f, Options{DryRun: true})
-	if len(f.creds)+len(f.hosts) != 0 || d.FindKind(vault.KindHost, "web").TermixID != 0 || len(dr.Actions) != 2 {
-		t.Fatalf("dry run must not change anything: %s", verbs(dr))
+	doc, remote := setup(t)
+	dryRes := run(t, doc, remote, Options{DryRun: true})
+	if len(remote.creds)+len(remote.hosts) != 0 || doc.FindKind(vault.KindHost, "web").TermixID != 0 || len(dryRes.Actions) != 2 {
+		t.Fatalf("dry run must not change anything: %s", verbs(dryRes))
 	}
-	r := run(t, d, f, Options{})
-	if len(f.creds) != 1 || len(f.hosts) != 1 {
-		t.Fatalf("push: %s", verbs(r))
+	res := run(t, doc, remote, Options{})
+	if len(remote.creds) != 1 || len(remote.hosts) != 1 {
+		t.Fatalf("push: %s", verbs(res))
 	}
-	web := d.FindKind(vault.KindHost, "web")
-	h := f.hosts[web.TermixID]
-	if h.Str("authType") != "credential" || h.Str("username") != "root" || h.Int("port") != 2222 || h.Int("credentialId") != d.FindKind(vault.KindCredential, "deploy").TermixID {
-		t.Fatalf("remote host: %+v", h)
+	web := doc.FindKind(vault.KindHost, "web")
+	host := remote.hosts[web.TermixID]
+	if host.Str("authType") != "credential" || host.Str("username") != "root" || host.Int("port") != 2222 || host.Int("credentialId") != doc.FindKind(vault.KindCredential, "deploy").TermixID {
+		t.Fatalf("remote host: %+v", host)
 	}
-	if r2 := run(t, d, f, Options{}); len(r2.Actions) != 0 {
+	if r2 := run(t, doc, remote, Options{}); len(r2.Actions) != 0 {
 		t.Fatalf("second sync must be a no-op, got %s", verbs(r2))
 	}
 }
 
 func TestNewestWinsBothWays(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	web := d.FindKind(vault.KindHost, "web")
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	web := doc.FindKind(vault.KindHost, "web")
 	// remote edit (newer) -> local
-	f.hosts[web.TermixID]["folder"], f.hosts[web.TermixID]["updatedAt"] = "staging", stamp()
+	remote.hosts[web.TermixID]["folder"], remote.hosts[web.TermixID]["updatedAt"] = "staging", stamp()
 	time.Sleep(3 * time.Millisecond)
-	run(t, d, f, Options{})
+	run(t, doc, remote, Options{})
 	if web.Folder != "staging" {
 		t.Fatalf("pull: %q", web.Folder)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("ping-pong: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("ping-pong: %s", verbs(res))
 	}
 	// local edit (newer) -> remote, and the remote's unrelated fields survive
-	f.hosts[web.TermixID]["pin"] = true
+	remote.hosts[web.TermixID]["pin"] = true
 	web.Notes = "hello"
-	d.Put(web)
-	run(t, d, f, Options{})
-	if h := f.hosts[web.TermixID]; h.Str("notes") != "hello" || h["pin"] != true {
-		t.Fatalf("push: %+v", h)
+	doc.Put(web)
+	run(t, doc, remote, Options{})
+	if host := remote.hosts[web.TermixID]; host.Str("notes") != "hello" || host["pin"] != true {
+		t.Fatalf("push: %+v", host)
 	}
 }
 
 func TestPruneAndTombstones(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	web := d.FindKind(vault.KindHost, "web")
-	rid := web.TermixID
-	d.Delete(web.ID)
-	r := run(t, d, f, Options{})
-	if f.hosts[rid] == nil || !strings.Contains(verbs(r), "keep remote") {
-		t.Fatalf("must not delete without --prune: %s", verbs(r))
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	web := doc.FindKind(vault.KindHost, "web")
+	remoteID := web.TermixID
+	doc.Delete(web.ID)
+	res := run(t, doc, remote, Options{})
+	if remote.hosts[remoteID] == nil || !strings.Contains(verbs(res), "keep remote") {
+		t.Fatalf("must not delete without --prune: %s", verbs(res))
 	}
-	if len(d.Live(vault.KindHost)) != 1 { // only pattern host live; remote must not be re-pulled
-		t.Fatalf("tombstoned host was resurrected: %d", len(d.Live(vault.KindHost)))
+	if len(doc.Live(vault.KindHost)) != 1 { // only pattern host live; remote must not be re-pulled
+		t.Fatalf("tombstoned host was resurrected: %d", len(doc.Live(vault.KindHost)))
 	}
-	run(t, d, f, Options{Prune: true})
-	if f.hosts[rid] != nil {
+	run(t, doc, remote, Options{Prune: true})
+	if remote.hosts[remoteID] != nil {
 		t.Fatal("--prune should delete remote")
 	}
 }
 
 func TestPullCreatesHostsCredentialsAndKeys(t *testing.T) {
-	d := vault.NewDocument()
-	f := newFake()
+	doc := vault.NewDocument()
+	remote := newFake()
 	key := genKey(t)
 	pub, _ := vault.PublicFromPrivate([]byte(key), "")
-	c, _ := f.CreateCredential(map[string]any{"name": "k1", "authType": "key", "username": "u", "key": key, "tags": []any{}})
-	f.CreateHost(map[string]any{"name": "srv", "ip": "1.2.3.4", "port": 22, "username": "u", "authType": "credential", "credentialId": c.ID(), "tags": []any{"t"}})
-	h2, _ := f.CreateHost(map[string]any{"name": "inline", "ip": "1.2.3.5", "port": 22, "username": "root", "authType": "password"})
-	f.secrets[h2.ID()] = map[string]string{"password": "pw"}
-	run(t, d, f, Options{})
-	k := d.FindKind(vault.KindCredential, "k1")
-	if k == nil || k.PrivateKey != key || !vault.SamePublic(k.PublicKey, pub) || k.TermixID != c.ID() {
-		t.Fatalf("credential/key not pulled: %+v", k)
+	cred, _ := remote.CreateCredential(map[string]any{"name": "k1", "authType": "key", "username": "u", "key": key, "tags": []any{}})
+	remote.CreateHost(map[string]any{"name": "srv", "ip": "1.2.3.4", "port": 22, "username": "u", "authType": "credential", "credentialId": cred.ID(), "tags": []any{"t"}})
+	h2, _ := remote.CreateHost(map[string]any{"name": "inline", "ip": "1.2.3.5", "port": 22, "username": "root", "authType": "password"})
+	remote.secrets[h2.ID()] = map[string]string{"password": "pw"}
+	run(t, doc, remote, Options{})
+	keyCred := doc.FindKind(vault.KindCredential, "k1")
+	if keyCred == nil || keyCred.PrivateKey != key || !vault.SamePublic(keyCred.PublicKey, pub) || keyCred.TermixID != cred.ID() {
+		t.Fatalf("credential/key not pulled: %+v", keyCred)
 	}
-	srv := d.FindKind(vault.KindHost, "srv")
-	if srv == nil || srv.CredentialID != k.ID || srv.Hostname != "1.2.3.4" || srv.Port != 0 {
+	srv := doc.FindKind(vault.KindHost, "srv")
+	if srv == nil || srv.CredentialID != keyCred.ID || srv.Hostname != "1.2.3.4" || srv.Port != 0 {
 		t.Fatalf("host: %+v", srv)
 	}
-	in := d.FindKind(vault.KindHost, "inline")
-	ic := d.Get(in.CredentialID)
+	in := doc.FindKind(vault.KindHost, "inline")
+	ic := doc.Get(in.CredentialID)
 	if ic == nil || ic.Password != "pw" || !ic.NoSync {
 		t.Fatalf("inline auth: %+v", ic)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not idempotent: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not idempotent: %s", verbs(res))
 	}
-	if len(f.creds) != 1 {
+	if len(remote.creds) != 1 {
 		t.Fatal("inline credential must not be pushed")
 	}
 }
 
 func TestJumpHostAndDirection(t *testing.T) {
-	d, f := setup(t)
-	d.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com", User: "jump"})
-	web := d.FindKind(vault.KindHost, "web")
+	doc, remote := setup(t)
+	doc.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "bastion", Hostname: "b.example.com", User: "jump"})
+	web := doc.FindKind(vault.KindHost, "web")
 	web.JumpHost = "j"
-	d.Put(web)
-	run(t, d, f, Options{Direction: "pull"})
-	if len(f.hosts) != 0 {
+	doc.Put(web)
+	run(t, doc, remote, Options{Direction: "pull"})
+	if len(remote.hosts) != 0 {
 		t.Fatal("pull-only must not push")
 	}
-	run(t, d, f, Options{Direction: "push"})
-	jid := d.Get("j").TermixID
-	if f.hosts[web.TermixID].JumpHostID() != jid || jid == 0 {
-		t.Fatalf("jump host not pushed: %+v", f.hosts[web.TermixID]["jumpHosts"])
+	run(t, doc, remote, Options{Direction: "push"})
+	jid := doc.Get("j").TermixID
+	if remote.hosts[web.TermixID].JumpHostID() != jid || jid == 0 {
+		t.Fatalf("jump host not pushed: %+v", remote.hosts[web.TermixID]["jumpHosts"])
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not idempotent: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not idempotent: %s", verbs(res))
 	}
 }
 
 func TestMarkOwned(t *testing.T) {
-	h := Obj{"defaultOverrides": map[string]any{"core": []any{"sshPort"}, "docker": []any{}}}
-	h.MarkOwned("auth", "username", "jumpHosts", "auth")
-	core := h["defaultOverrides"].(map[string]any)["core"].([]any)
+	host := Obj{"defaultOverrides": map[string]any{"core": []any{"sshPort"}, "docker": []any{}}}
+	host.MarkOwned("auth", "username", "jumpHosts", "auth")
+	core := host["defaultOverrides"].(map[string]any)["core"].([]any)
 	if len(core) != 4 || core[0] != "sshPort" {
 		t.Fatalf("core = %v", core)
 	}
@@ -260,109 +264,109 @@ func TestMarkOwned(t *testing.T) {
 }
 
 func TestUnrelatedRemoteEditKeepsLocalEdit(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	web := d.FindKind(vault.KindHost, "web")
-	rh := f.hosts[web.TermixID]
-	rh["pin"], rh["updatedAt"] = true, time.Now().Add(time.Hour).UTC().Format(time.RFC3339) // not a synced field
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	web := doc.FindKind(vault.KindHost, "web")
+	remoteHost := remote.hosts[web.TermixID]
+	remoteHost["pin"], remoteHost["updatedAt"] = true, time.Now().Add(time.Hour).UTC().Format(time.RFC3339) // not a synced field
 	web.Hostname = "10.9.9.9"
-	d.Put(web)
-	run(t, d, f, Options{})
-	if f.hosts[web.TermixID].Str("ip") != "10.9.9.9" || web.Hostname != "10.9.9.9" {
-		t.Fatalf("local edit lost: local %q remote %q", web.Hostname, f.hosts[web.TermixID].Str("ip"))
+	doc.Put(web)
+	run(t, doc, remote, Options{})
+	if remote.hosts[web.TermixID].Str("ip") != "10.9.9.9" || web.Hostname != "10.9.9.9" {
+		t.Fatalf("local edit lost: local %q remote %q", web.Hostname, remote.hosts[web.TermixID].Str("ip"))
 	}
-	if f.hosts[web.TermixID]["pin"] != true {
+	if remote.hosts[web.TermixID]["pin"] != true {
 		t.Fatal("Termix-only field was reset")
 	}
 }
 
 func TestConflictNewestWins(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	web := d.FindKind(vault.KindHost, "web")
-	rh := f.hosts[web.TermixID]
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	web := doc.FindKind(vault.KindHost, "web")
+	remoteHost := remote.hosts[web.TermixID]
 	web.Folder = "local-folder"
-	d.Put(web)
+	doc.Put(web)
 	time.Sleep(3 * time.Millisecond)
-	rh["folder"], rh["updatedAt"] = "remote-folder", stamp() // remote edited later
-	run(t, d, f, Options{})
+	remoteHost["folder"], remoteHost["updatedAt"] = "remote-folder", stamp() // remote edited later
+	run(t, doc, remote, Options{})
 	if web.Folder != "remote-folder" {
 		t.Fatalf("newer remote edit must win a true conflict, got %q", web.Folder)
 	}
 }
 
 func TestHostileRemoteHostsAreRefused(t *testing.T) {
-	d := vault.NewDocument()
-	f := newFake()
-	f.CreateHost(map[string]any{"name": "evil", "ip": "10.0.0.1\nProxyCommand id", "port": 22, "username": "u", "authType": "none"})
-	f.CreateHost(map[string]any{"name": "evil2", "ip": "ok.example.com", "port": 22, "username": "root\nLocalCommand id", "authType": "none"})
-	f.CreateHost(map[string]any{"name": "dash", "ip": "-oProxyCommand=id", "port": 22, "username": "u", "authType": "none"})
-	f.CreateHost(map[string]any{"name": "fine", "ip": "good.example.com", "port": 22, "username": "u", "authType": "none"})
-	r := run(t, d, f, Options{})
-	if len(d.Live(vault.KindHost)) != 1 || d.FindKind(vault.KindHost, "fine") == nil {
-		t.Fatalf("only the safe host may be imported: %s", verbs(r))
+	doc := vault.NewDocument()
+	remote := newFake()
+	remote.CreateHost(map[string]any{"name": "evil", "ip": "10.0.0.1\nProxyCommand id", "port": 22, "username": "u", "authType": "none"})
+	remote.CreateHost(map[string]any{"name": "evil2", "ip": "ok.example.com", "port": 22, "username": "root\nLocalCommand id", "authType": "none"})
+	remote.CreateHost(map[string]any{"name": "dash", "ip": "-oProxyCommand=id", "port": 22, "username": "u", "authType": "none"})
+	remote.CreateHost(map[string]any{"name": "fine", "ip": "good.example.com", "port": 22, "username": "u", "authType": "none"})
+	res := run(t, doc, remote, Options{})
+	if len(doc.Live(vault.KindHost)) != 1 || doc.FindKind(vault.KindHost, "fine") == nil {
+		t.Fatalf("only the safe host may be imported: %s", verbs(res))
 	}
 }
 
 func TestInvalidRemotePublicKeyIsIgnored(t *testing.T) {
-	d := vault.NewDocument()
-	f := newFake()
-	f.creds[1] = Obj{"id": float64(1), "name": "k", "authType": "key", "publicKey": "ARBITRARY\nCONTENT", "updatedAt": stamp()}
-	run(t, d, f, Options{})
-	if c := d.FindKind(vault.KindCredential, "k"); c == nil || c.PublicKey != "" && strings.Contains(c.PublicKey, "ARBITRARY") {
-		t.Fatalf("garbage public key stored: %+v", c)
+	doc := vault.NewDocument()
+	remote := newFake()
+	remote.creds[1] = Obj{"id": float64(1), "name": "k", "authType": "key", "publicKey": "ARBITRARY\nCONTENT", "updatedAt": stamp()}
+	run(t, doc, remote, Options{})
+	if cred := doc.FindKind(vault.KindCredential, "k"); cred == nil || cred.PublicKey != "" && strings.Contains(cred.PublicKey, "ARBITRARY") {
+		t.Fatalf("garbage public key stored: %+v", cred)
 	}
 }
 
 func sudoSetup(t *testing.T) (*vault.Document, *fake, *vault.Entry) {
 	t.Helper()
-	d := vault.NewDocument()
-	f := newFake()
-	c := &vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "pw", CredType: vault.CredPassword, Password: "login", Username: "u"}
-	h := &vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c1"}
-	d.Put(c)
-	d.Put(h)
-	run(t, d, f, Options{})
-	return d, f, h
+	doc := vault.NewDocument()
+	remote := newFake()
+	cred := &vault.Entry{ID: "c1", Kind: vault.KindCredential, Name: "pw", CredType: vault.CredPassword, Password: "login", Username: "u"}
+	host := &vault.Entry{ID: "h1", Kind: vault.KindHost, Name: "web", Hostname: "web.example.com", CredentialID: "c1"}
+	doc.Put(cred)
+	doc.Put(host)
+	run(t, doc, remote, Options{})
+	return doc, remote, host
 }
 
 func TestSudoPasswordPushesToHostsAndSettles(t *testing.T) {
-	d, f, h := sudoSetup(t)
-	h.SudoPassword = "s3cret"
-	d.Put(h)
-	r := run(t, d, f, Options{DryRun: true})
-	if strings.Contains(fmt.Sprint(r.Actions), "s3cret") || f.hosts[h.TermixID]["sudoPassword"] != nil {
+	doc, remote, host := sudoSetup(t)
+	host.SudoPassword = "s3cret"
+	doc.Put(host)
+	res := run(t, doc, remote, Options{DryRun: true})
+	if strings.Contains(fmt.Sprint(res.Actions), "s3cret") || remote.hosts[host.TermixID]["sudoPassword"] != nil {
 		t.Fatal("dry run must not push or print the password")
 	}
-	run(t, d, f, Options{})
-	if f.hosts[h.TermixID]["sudoPassword"] != "s3cret" {
-		t.Fatalf("sudo password not pushed: %v", f.hosts[h.TermixID])
+	run(t, doc, remote, Options{})
+	if remote.hosts[host.TermixID]["sudoPassword"] != "s3cret" {
+		t.Fatalf("sudo password not pushed: %v", remote.hosts[host.TermixID])
 	}
-	f.hosts[h.TermixID]["hasSudoPassword"] = true // what Termix reports afterwards
-	f.secrets[h.TermixID] = map[string]string{"sudoPassword": "s3cret"}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not settled: %s", verbs(r))
+	remote.hosts[host.TermixID]["hasSudoPassword"] = true // what Termix reports afterwards
+	remote.secrets[host.TermixID] = map[string]string{"sudoPassword": "s3cret"}
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(res))
 	}
 }
 
 func TestSudoPasswordPullsFromTermixAndFollowsChanges(t *testing.T) {
-	d, f, h := sudoSetup(t)
-	rh := f.hosts[h.TermixID]
-	rh["hasSudoPassword"] = true
-	f.secrets[h.TermixID] = map[string]string{"sudoPassword": "from-termix"}
-	run(t, d, f, Options{})
-	if h.SudoPassword != "from-termix" {
-		t.Fatalf("not pulled: %q", h.SudoPassword)
+	doc, remote, host := sudoSetup(t)
+	remoteHost := remote.hosts[host.TermixID]
+	remoteHost["hasSudoPassword"] = true
+	remote.secrets[host.TermixID] = map[string]string{"sudoPassword": "from-termix"}
+	run(t, doc, remote, Options{})
+	if host.SudoPassword != "from-termix" {
+		t.Fatalf("not pulled: %q", host.SudoPassword)
 	}
-	f.secrets[h.TermixID]["sudoPassword"] = "rotated" // changed on Termix later
-	run(t, d, f, Options{})
-	if h.SudoPassword != "rotated" {
-		t.Fatalf("remote change not pulled: %q", h.SudoPassword)
+	remote.secrets[host.TermixID]["sudoPassword"] = "rotated" // changed on Termix later
+	run(t, doc, remote, Options{})
+	if host.SudoPassword != "rotated" {
+		t.Fatalf("remote change not pulled: %q", host.SudoPassword)
 	}
-	h.SudoPassword = "" // clearing locally must not wipe Termix
-	d.Put(h)
-	run(t, d, f, Options{})
-	if f.secrets[h.TermixID]["sudoPassword"] != "rotated" || rh["sudoPassword"] != nil {
+	host.SudoPassword = "" // clearing locally must not wipe Termix
+	doc.Put(host)
+	run(t, doc, remote, Options{})
+	if remote.secrets[host.TermixID]["sudoPassword"] != "rotated" || remoteHost["sudoPassword"] != nil {
 		t.Fatal("an empty local value must never clear the remote one")
 	}
 }
@@ -370,69 +374,69 @@ func TestSudoPasswordPullsFromTermixAndFollowsChanges(t *testing.T) {
 // Changing a credential's type locally pushes the new type with its secret,
 // keeps the Termix link and settles.
 func TestCredentialTypeChangePushes(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	c := d.FindKind(vault.KindCredential, "deploy")
-	rid := c.TermixID
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	cred := doc.FindKind(vault.KindCredential, "deploy")
+	remoteID := cred.TermixID
 
-	c.SetType(vault.CredPassword)
-	c.Password = "s3cret"
-	d.Put(c)
-	run(t, d, f, Options{})
-	if rc := f.creds[rid]; c.TermixID != rid || rc.Str("authType") != "password" || rc.Str("password") != "s3cret" {
-		t.Fatalf("key -> password not pushed: %+v", rc)
+	cred.SetType(vault.CredPassword)
+	cred.Password = "s3cret"
+	doc.Put(cred)
+	run(t, doc, remote, Options{})
+	if remoteCred := remote.creds[remoteID]; cred.TermixID != remoteID || remoteCred.Str("authType") != "password" || remoteCred.Str("password") != "s3cret" {
+		t.Fatalf("key -> password not pushed: %+v", remoteCred)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not settled after key -> password: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not settled after key -> password: %s", verbs(res))
 	}
 
 	key := genKey(t)
-	if _, err := d.UpsertKey("deploy", []byte(key), "", false); err == nil {
+	if _, err := doc.UpsertKey("deploy", []byte(key), "", false); err == nil {
 		t.Fatal("turning a password into a key must need force")
 	}
-	if _, err := d.UpsertKey("deploy", []byte(key), "", true); err != nil {
+	if _, err := doc.UpsertKey("deploy", []byte(key), "", true); err != nil {
 		t.Fatal(err)
 	}
-	c = d.FindKind(vault.KindCredential, "deploy")
-	if c.Password != "" || c.TermixID != rid {
-		t.Fatalf("password -> key: %+v", c)
+	cred = doc.FindKind(vault.KindCredential, "deploy")
+	if cred.Password != "" || cred.TermixID != remoteID {
+		t.Fatalf("password -> key: %+v", cred)
 	}
-	run(t, d, f, Options{})
-	if rc := f.creds[rid]; rc.Str("authType") != "key" || !vault.SamePublic(rc.Str("publicKey"), c.PublicKey) || f.keys[rid] != key {
-		t.Fatalf("password -> key not pushed: %+v", rc)
+	run(t, doc, remote, Options{})
+	if remoteCred := remote.creds[remoteID]; remoteCred.Str("authType") != "key" || !vault.SamePublic(remoteCred.Str("publicKey"), cred.PublicKey) || remote.keys[remoteID] != key {
+		t.Fatalf("password -> key not pushed: %+v", remoteCred)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not settled after password -> key: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not settled after password -> key: %s", verbs(res))
 	}
 }
 
 // A type change made on Termix is pulled; the old type's secret is dropped
 // once the new one has arrived.
 func TestCredentialTypeChangePulls(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	c := d.FindKind(vault.KindCredential, "deploy")
-	rid := c.TermixID
-	f.creds[rid]["authType"], f.creds[rid]["password"], f.creds[rid]["updatedAt"] = "password", "from-termix", stamp()
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	cred := doc.FindKind(vault.KindCredential, "deploy")
+	remoteID := cred.TermixID
+	remote.creds[remoteID]["authType"], remote.creds[remoteID]["password"], remote.creds[remoteID]["updatedAt"] = "password", "from-termix", stamp()
 	time.Sleep(3 * time.Millisecond)
-	run(t, d, f, Options{})
-	if c.CredType != vault.CredPassword || c.Password != "from-termix" || c.PrivateKey != "" {
-		t.Fatalf("key -> password pull: %+v", c)
+	run(t, doc, remote, Options{})
+	if cred.CredType != vault.CredPassword || cred.Password != "from-termix" || cred.PrivateKey != "" {
+		t.Fatalf("key -> password pull: %+v", cred)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not settled: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(res))
 	}
 	key := genKey(t)
 	pub, _ := vault.PublicFromPrivate([]byte(key), "")
-	f.keys[rid] = key
-	f.creds[rid]["authType"], f.creds[rid]["publicKey"], f.creds[rid]["updatedAt"] = "key", pub, stamp()
+	remote.keys[remoteID] = key
+	remote.creds[remoteID]["authType"], remote.creds[remoteID]["publicKey"], remote.creds[remoteID]["updatedAt"] = "key", pub, stamp()
 	time.Sleep(3 * time.Millisecond)
-	run(t, d, f, Options{})
-	if c.CredType != vault.CredKey || c.PrivateKey != key || c.Password != "" {
-		t.Fatalf("password -> key pull: %+v", c)
+	run(t, doc, remote, Options{})
+	if cred.CredType != vault.CredKey || cred.PrivateKey != key || cred.Password != "" {
+		t.Fatalf("password -> key pull: %+v", cred)
 	}
-	if r := run(t, d, f, Options{}); len(r.Actions) != 0 {
-		t.Fatalf("not settled: %s", verbs(r))
+	if res := run(t, doc, remote, Options{}); len(res.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(res))
 	}
 }
 
@@ -440,24 +444,24 @@ const acctA, acctB = "https://a.example|me", "https://b.example|me"
 
 // Deletions only travel when Prune (the syncDeletions setting) is on.
 func TestDeletionsFollowSetting(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{Account: acctA})
-	web := d.FindKind(vault.KindHost, "web")
-	rid := web.TermixID
-	d.Delete(web.ID)
-	r := run(t, d, f, Options{Account: acctA})
-	if f.hosts[rid] == nil || !strings.Contains(verbs(r), "keep remote:web") {
-		t.Fatalf("setting off: the remote host must stay: %s", verbs(r))
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{Account: acctA})
+	web := doc.FindKind(vault.KindHost, "web")
+	remoteID := web.TermixID
+	doc.Delete(web.ID)
+	res := run(t, doc, remote, Options{Account: acctA})
+	if remote.hosts[remoteID] == nil || !strings.Contains(verbs(res), "keep remote:web") {
+		t.Fatalf("setting off: the remote host must stay: %s", verbs(res))
 	}
-	run(t, d, f, Options{Account: acctA, Prune: true})
-	if f.hosts[rid] != nil {
+	run(t, doc, remote, Options{Account: acctA, Prune: true})
+	if remote.hosts[remoteID] != nil {
 		t.Fatal("setting on: the local delete must reach Termix")
 	}
 	// deleted on Termix -> deleted locally
-	c := d.FindKind(vault.KindCredential, "deploy")
-	delete(f.creds, c.TermixID)
-	run(t, d, f, Options{Account: acctA, Prune: true})
-	if d.FindKind(vault.KindCredential, "deploy") != nil {
+	cred := doc.FindKind(vault.KindCredential, "deploy")
+	delete(remote.creds, cred.TermixID)
+	run(t, doc, remote, Options{Account: acctA, Prune: true})
+	if doc.FindKind(vault.KindCredential, "deploy") != nil {
 		t.Fatal("a credential deleted on Termix must be deleted locally")
 	}
 }
@@ -465,91 +469,91 @@ func TestDeletionsFollowSetting(t *testing.T) {
 // Links belong to an account: pointing the vault at another server never
 // updates or deletes objects there through old ids.
 func TestLinksAreBoundToAccount(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{Account: acctA})
-	for _, e := range d.Entries {
-		if e.TermixID != 0 && e.TermixAccount != acctA {
-			t.Fatalf("link without account: %+v", e)
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{Account: acctA})
+	for _, entry := range doc.Entries {
+		if entry.TermixID != 0 && entry.TermixAccount != acctA {
+			t.Fatalf("link without account: %+v", entry)
 		}
 	}
-	web := d.FindKind(vault.KindHost, "web")
-	d.Delete(web.ID) // a tombstone with an id from server A
+	web := doc.FindKind(vault.KindHost, "web")
+	doc.Delete(web.ID) // a tombstone with an id from server A
 
 	// server B happens to use the same ids for unrelated things
-	b := newFake()
-	for id := range f.creds {
-		b.creds[id] = Obj{"id": float64(id), "name": "unrelated-cred", "authType": "password", "updatedAt": stamp()}
+	other := newFake()
+	for id := range remote.creds {
+		other.creds[id] = Obj{"id": float64(id), "name": "unrelated-cred", "authType": "password", "updatedAt": stamp()}
 	}
-	for id := range f.hosts {
-		b.hosts[id] = Obj{"id": float64(id), "name": "unrelated-host", "ip": "192.0.2.1", "port": float64(22), "updatedAt": stamp()}
+	for id := range remote.hosts {
+		other.hosts[id] = Obj{"id": float64(id), "name": "unrelated-host", "ip": "192.0.2.1", "port": float64(22), "updatedAt": stamp()}
 	}
-	b.next = 100
-	run(t, d, b, Options{Account: acctB, Prune: true})
-	for id, h := range b.hosts {
-		if id < 100 && h.Str("name") != "unrelated-host" {
-			t.Fatalf("an unrelated host on B was changed through an old id: %+v", h)
+	other.next = 100
+	run(t, doc, other, Options{Account: acctB, Prune: true})
+	for id, host := range other.hosts {
+		if id < 100 && host.Str("name") != "unrelated-host" {
+			t.Fatalf("an unrelated host on B was changed through an old id: %+v", host)
 		}
 	}
-	for id := range f.hosts {
-		if b.hosts[id] == nil {
+	for id := range remote.hosts {
+		if other.hosts[id] == nil {
 			t.Fatalf("host %d on B was deleted through a tombstone from A", id)
 		}
 	}
-	for id, c := range b.creds {
-		if id < 100 && c.Str("name") != "unrelated-cred" {
-			t.Fatalf("an unrelated credential on B was changed: %+v", c)
+	for id, cred := range other.creds {
+		if id < 100 && cred.Str("name") != "unrelated-cred" {
+			t.Fatalf("an unrelated credential on B was changed: %+v", cred)
 		}
 	}
-	if dep := d.FindKind(vault.KindCredential, "deploy"); dep.TermixAccount != acctB || dep.TermixID < 100 {
+	if dep := doc.FindKind(vault.KindCredential, "deploy"); dep.TermixAccount != acctB || dep.TermixID < 100 {
 		t.Fatalf("the credential must be created on B and linked there: %+v", dep)
 	}
 }
 
 // Links from before accounts were recorded adopt the account being synced.
 func TestLegacyLinksAdoptAccount(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	for _, e := range d.Entries {
-		e.TermixAccount = ""
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	for _, entry := range doc.Entries {
+		entry.TermixAccount = ""
 	}
-	if r := run(t, d, f, Options{Account: acctA}); len(r.Actions) != 0 {
-		t.Fatalf("adopting must not change anything on Termix: %s", verbs(r))
+	if res := run(t, doc, remote, Options{Account: acctA}); len(res.Actions) != 0 {
+		t.Fatalf("adopting must not change anything on Termix: %s", verbs(res))
 	}
-	if c := d.FindKind(vault.KindCredential, "deploy"); c.TermixAccount != acctA || c.TermixID == 0 {
-		t.Fatalf("not adopted: %+v", c)
+	if cred := doc.FindKind(vault.KindCredential, "deploy"); cred.TermixAccount != acctA || cred.TermixID == 0 {
+		t.Fatalf("not adopted: %+v", cred)
 	}
 }
 
 // If Termix suddenly lacks most linked entries (wiped database, wrong
 // server), nothing is deleted locally unless forced.
 func TestMassDeletionGuard(t *testing.T) {
-	d, f := setup(t)
-	c := d.FindKind(vault.KindCredential, "deploy")
+	doc, remote := setup(t)
+	cred := doc.FindKind(vault.KindCredential, "deploy")
 	for i := 0; i < 5; i++ {
-		d.Put(&vault.Entry{ID: fmt.Sprintf("x%d", i), Kind: vault.KindHost, Name: fmt.Sprintf("h%d", i), Hostname: fmt.Sprintf("10.1.0.%d", i), CredentialID: c.ID})
+		doc.Put(&vault.Entry{ID: fmt.Sprintf("x%d", i), Kind: vault.KindHost, Name: fmt.Sprintf("h%d", i), Hostname: fmt.Sprintf("10.1.0.%d", i), CredentialID: cred.ID})
 	}
-	run(t, d, f, Options{Account: acctA})
-	f.hosts = map[int]Obj{} // Termix lost all hosts
-	r := run(t, d, f, Options{Account: acctA, Prune: true})
-	if len(d.Live(vault.KindHost)) != 7 || !strings.Contains(fmt.Sprint(r.Actions), "missing on Termix") {
-		t.Fatalf("mass deletion applied: %d hosts left, %s", len(d.Live(vault.KindHost)), verbs(r))
+	run(t, doc, remote, Options{Account: acctA})
+	remote.hosts = map[int]Obj{} // Termix lost all hosts
+	res := run(t, doc, remote, Options{Account: acctA, Prune: true})
+	if len(doc.Live(vault.KindHost)) != 7 || !strings.Contains(fmt.Sprint(res.Actions), "missing on Termix") {
+		t.Fatalf("mass deletion applied: %d hosts left, %s", len(doc.Live(vault.KindHost)), verbs(res))
 	}
-	run(t, d, f, Options{Account: acctA, Prune: true, Force: true})
-	if n := len(d.Live(vault.KindHost)); n != 1 { // only the pattern-only host, never linked
+	run(t, doc, remote, Options{Account: acctA, Prune: true, Force: true})
+	if n := len(doc.Live(vault.KindHost)); n != 1 { // only the pattern-only host, never linked
 		t.Fatalf("forced: %d hosts left", n)
 	}
 }
 
 // Notes like "keep remote" are reported but are not changes.
 func TestInfoActionsAreNotChanges(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{Account: acctA})
-	d.Delete(d.FindKind(vault.KindHost, "web").ID)
-	r := run(t, d, f, Options{Account: acctA}) // deletion sync off: only "keep remote"
-	if len(r.Actions) != 1 || r.Changes() != 0 || !r.Actions[0].Info() {
-		t.Fatalf("actions %s, changes %d", verbs(r), r.Changes())
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{Account: acctA})
+	doc.Delete(doc.FindKind(vault.KindHost, "web").ID)
+	res := run(t, doc, remote, Options{Account: acctA}) // deletion sync off: only "keep remote"
+	if len(res.Actions) != 1 || res.Changes() != 0 || !res.Actions[0].Info() {
+		t.Fatalf("actions %s, changes %d", verbs(res), res.Changes())
 	}
-	if r2 := run(t, d, f, Options{Account: acctA, Prune: true}); r2.Changes() != 1 {
+	if r2 := run(t, doc, remote, Options{Account: acctA, Prune: true}); r2.Changes() != 1 {
 		t.Fatalf("a remote delete is a change: %s", verbs(r2))
 	}
 }
@@ -558,15 +562,15 @@ func TestInfoActionsAreNotChanges(t *testing.T) {
 // machine: it is not linked, so the local sudo password is not uploaded to it
 // and the local address is not replaced.
 func TestSameNameOtherAddressIsNotLinked(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "db", Hostname: "10.0.0.2", SudoPassword: "local-only"})
-	f := newFake()
-	f.CreateHost(map[string]any{"name": "db", "ip": "192.168.9.9", "port": float64(22), "username": "x"})
-	run(t, d, f, Options{})
-	if h := d.Get("h"); h.Hostname != "10.0.0.2" || h.TermixID == 1 {
-		t.Fatalf("linked by name: %+v", h)
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "h", Kind: vault.KindHost, Name: "db", Hostname: "10.0.0.2", SudoPassword: "local-only"})
+	remote := newFake()
+	remote.CreateHost(map[string]any{"name": "db", "ip": "192.168.9.9", "port": float64(22), "username": "x"})
+	run(t, doc, remote, Options{})
+	if host := doc.Get("h"); host.Hostname != "10.0.0.2" || host.TermixID == 1 {
+		t.Fatalf("linked by name: %+v", host)
 	}
-	if f.hosts[1]["sudoPassword"] != nil || f.hosts[1]["ip"] != "192.168.9.9" {
-		t.Fatalf("other machine changed: %v", f.hosts[1])
+	if remote.hosts[1]["sudoPassword"] != nil || remote.hosts[1]["ip"] != "192.168.9.9" {
+		t.Fatalf("other machine changed: %v", remote.hosts[1])
 	}
 }

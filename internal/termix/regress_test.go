@@ -16,19 +16,19 @@ import (
 // the local private key with keyOf(rid), which is "" when no Termix host uses
 // the credential (or when the reveal call fails transiently).
 func TestReviewPullWipesLocalPrivateKey(t *testing.T) {
-	d := vault.NewDocument()
+	doc := vault.NewDocument()
 	key := genKey(t)
-	c, _ := d.UpsertKey("deploy", []byte(key), "", false)
-	f := newFake()
-	run(t, d, f, Options{}) // pushes credential, links it
-	rid := c.TermixID
+	cred, _ := doc.UpsertKey("deploy", []byte(key), "", false)
+	remote := newFake()
+	run(t, doc, remote, Options{}) // pushes credential, links it
+	rid := cred.TermixID
 	// Termix side: someone sets a key password field (or the server returns a
 	// different keyPassword); remote becomes newer.
 	time.Sleep(5 * time.Millisecond)
-	f.creds[rid]["keyPassword"] = "something"
-	f.creds[rid]["updatedAt"] = stamp()
-	run(t, d, f, Options{})
-	if c.PrivateKey == "" {
+	remote.creds[rid]["keyPassword"] = "something"
+	remote.creds[rid]["updatedAt"] = stamp()
+	run(t, doc, remote, Options{})
+	if cred.PrivateKey == "" {
 		t.Fatalf("BUG: local private key wiped by pull (no host references credential, keyOf returned \"\")")
 	}
 }
@@ -36,15 +36,15 @@ func TestReviewPullWipesLocalPrivateKey(t *testing.T) {
 // Deleting a credential that a host references produces a sync that never
 // settles: every run reports "update local" and marks the vault changed.
 func TestReviewDanglingCredentialPingPong(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	c := d.FindKind(vault.KindCredential, "deploy")
-	d.Delete(c.ID) // `sshvault rm deploy`
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	cred := doc.FindKind(vault.KindCredential, "deploy")
+	doc.Delete(cred.ID) // `sshvault rm deploy`
 	var last string
 	for i := 0; i < 4; i++ {
-		r := run(t, d, f, Options{})
-		last = verbs(r)
-		t.Logf("run %d: %s changed=%v", i, last, r.Changed)
+		res := run(t, doc, remote, Options{})
+		last = verbs(res)
+		t.Logf("run %d: %s changed=%v", i, last, res.Changed)
 	}
 	if strings.Contains(last, "update local:web") {
 		t.Fatalf("BUG: sync never converges after rm of referenced credential: %s", last)
@@ -54,29 +54,29 @@ func TestReviewDanglingCredentialPingPong(t *testing.T) {
 // A Termix server whose clock (or stored updatedAt) is ahead makes every local
 // edit lose: "newest wins" overwrites the user's edit with the remote value.
 func TestReviewFutureRemoteTimestampEatsLocalEdits(t *testing.T) {
-	d, f := setup(t)
-	run(t, d, f, Options{})
-	h := d.FindKind(vault.KindHost, "web")
-	for _, rh := range f.hosts {
-		rh["updatedAt"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	host := doc.FindKind(vault.KindHost, "web")
+	for _, remoteHost := range remote.hosts {
+		remoteHost["updatedAt"] = time.Now().Add(time.Hour).UTC().Format(time.RFC3339)
 	}
-	h.Hostname = "10.9.9.9" // user edit after the last sync
-	d.Put(h)
-	run(t, d, f, Options{})
-	if h.Hostname != "10.9.9.9" {
-		t.Fatalf("BUG: local edit silently reverted to %q (remote clock ahead)", h.Hostname)
+	host.Hostname = "10.9.9.9" // user edit after the last sync
+	doc.Put(host)
+	run(t, doc, remote, Options{})
+	if host.Hostname != "10.9.9.9" {
+		t.Fatalf("BUG: local edit silently reverted to %q (remote clock ahead)", host.Hostname)
 	}
 }
 
 // A remote host that jumps through itself becomes "ProxyJump <self>" in the
 // generated ssh config (ssh recurses spawning itself).
 func TestReviewSelfJumpPulled(t *testing.T) {
-	d := vault.NewDocument()
-	f := newFake()
-	f.hosts[5] = Obj{"id": float64(5), "name": "loop", "ip": "10.0.0.1", "port": float64(22), "username": "u",
+	doc := vault.NewDocument()
+	remote := newFake()
+	remote.hosts[5] = Obj{"id": float64(5), "name": "loop", "ip": "10.0.0.1", "port": float64(22), "username": "u",
 		"authType": "none", "updatedAt": stamp(), "jumpHosts": []any{map[string]any{"hostId": float64(5)}}}
-	run(t, d, f, Options{Direction: "pull"})
-	conf := sshconfig.Render(d, func(*vault.Entry) string { return "x" })
+	run(t, doc, remote, Options{Direction: "pull"})
+	conf := sshconfig.Render(doc, func(*vault.Entry) string { return "x" })
 	if strings.Contains(conf, "ProxyJump loop") {
 		t.Fatalf("BUG: self jump accepted from Termix:\n%s", conf)
 	}
@@ -86,17 +86,17 @@ func TestReviewSelfJumpPulled(t *testing.T) {
 // ip/port/user is linked to the remote host that has the other name, before
 // the exact-name match gets a chance.
 func TestReviewLinkPrefersIPOverExactName(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "x1", Kind: vault.KindHost, Name: "a-alias", Hostname: "10.0.0.5", User: "root"})
-	d.Put(&vault.Entry{ID: "x2", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", User: "root"})
-	f := newFake()
-	f.hosts[9] = Obj{"id": float64(9), "name": "web", "ip": "10.0.0.5", "port": float64(22), "username": "root",
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "x1", Kind: vault.KindHost, Name: "a-alias", Hostname: "10.0.0.5", User: "root"})
+	doc.Put(&vault.Entry{ID: "x2", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", User: "root"})
+	remote := newFake()
+	remote.hosts[9] = Obj{"id": float64(9), "name": "web", "ip": "10.0.0.5", "port": float64(22), "username": "root",
 		"authType": "none", "notes": "important remote-only notes", "updatedAt": "2020-01-01T00:00:00Z"}
-	r := run(t, d, f, Options{})
-	t.Logf("%s", verbs(r))
-	if d.Get("x2").TermixID != 9 {
+	res := run(t, doc, remote, Options{})
+	t.Logf("%s", verbs(res))
+	if doc.Get("x2").TermixID != 9 {
 		t.Fatalf("BUG: remote host 'web' linked to vault host %q, not to vault host 'web'; remote now named %q",
-			map[bool]string{true: "a-alias"}[d.Get("x1").TermixID == 9], f.hosts[9].Str("name"))
+			map[bool]string{true: "a-alias"}[doc.Get("x1").TermixID == 9], remote.hosts[9].Str("name"))
 	}
 }
 
@@ -104,14 +104,14 @@ func TestReviewLinkPrefersIPOverExactName(t *testing.T) {
 // host in Termix: the freshly imported (newer, sparse) vault entry wins as a
 // whole and blanks the remote folder/tags/notes. Same for credentials.
 func TestReviewFirstLinkWipesRemoteMetadata(t *testing.T) {
-	d := vault.NewDocument()
-	d.Put(&vault.Entry{ID: "x2", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", User: "root"})
-	f := newFake()
-	f.hosts[9] = Obj{"id": float64(9), "name": "web", "ip": "10.0.0.5", "port": float64(22), "username": "root",
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "x2", Kind: vault.KindHost, Name: "web", Hostname: "10.0.0.5", User: "root"})
+	remote := newFake()
+	remote.hosts[9] = Obj{"id": float64(9), "name": "web", "ip": "10.0.0.5", "port": float64(22), "username": "root",
 		"authType": "none", "folder": "prod", "tags": []any{"db"}, "notes": "runbook: ...", "updatedAt": "2026-01-01T00:00:00Z"}
-	r := run(t, d, f, Options{})
-	t.Logf("%s", verbs(r))
-	if f.hosts[9].Str("notes") == "" || f.hosts[9].Str("folder") == "" {
-		t.Fatalf("BUG: first sync wiped remote metadata: folder=%q notes=%q tags=%v", f.hosts[9].Str("folder"), f.hosts[9].Str("notes"), f.hosts[9].Tags())
+	res := run(t, doc, remote, Options{})
+	t.Logf("%s", verbs(res))
+	if remote.hosts[9].Str("notes") == "" || remote.hosts[9].Str("folder") == "" {
+		t.Fatalf("BUG: first sync wiped remote metadata: folder=%q notes=%q tags=%v", remote.hosts[9].Str("folder"), remote.hosts[9].Str("notes"), remote.hosts[9].Tags())
 	}
 }

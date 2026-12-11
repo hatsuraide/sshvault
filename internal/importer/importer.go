@@ -22,88 +22,89 @@ type Report struct{ Added, Updated, Skipped []string }
 func (r *Report) add(s string)  { r.Added = append(r.Added, s) }
 func (r *Report) skip(s string) { r.Skipped = append(r.Skipped, s) }
 
-func expand(p string) string {
-	if strings.HasPrefix(p, "~/") {
-		h, _ := os.UserHomeDir()
-		return filepath.Join(h, p[2:])
+func expand(path string) string {
+	if strings.HasPrefix(path, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, path[2:])
 	}
-	return p
+	return path
 }
 
 func stem(path string) string {
-	b := filepath.Base(path)
-	return strings.TrimSuffix(b, filepath.Ext(b))
+	base := filepath.Base(path)
+	return strings.TrimSuffix(base, filepath.Ext(base))
 }
 
 // Keys imports private key files (or every key file in the given directories).
 func Keys(doc *vault.Document, paths []string, passphrase string) *Report {
-	r := &Report{}
+	report := &Report{}
 	var files []string
-	for _, p := range paths {
-		p = expand(p)
-		st, err := os.Stat(p)
+	for _, path := range paths {
+		path = expand(path)
+		info, err := os.Stat(path)
 		if err != nil {
-			r.skip(p + ": " + err.Error())
+			report.skip(path + ": " + err.Error())
 			continue
 		}
-		if !st.IsDir() {
-			files = append(files, p)
+		if !info.IsDir() {
+			files = append(files, path)
 			continue
 		}
-		ents, _ := os.ReadDir(p)
-		for _, e := range ents {
-			n := e.Name()
-			if !e.Type().IsRegular() || strings.HasSuffix(n, ".pub") || n == "known_hosts" || n == "authorized_keys" || n == "config" {
+		dirEntries, _ := os.ReadDir(path)
+		for _, dirEntry := range dirEntries {
+			name := dirEntry.Name()
+			notAKey := strings.HasSuffix(name, ".pub") || name == "known_hosts" || name == "authorized_keys" || name == "config"
+			if !dirEntry.Type().IsRegular() || notAKey {
 				continue
 			}
-			files = append(files, filepath.Join(p, n))
+			files = append(files, filepath.Join(path, name))
 		}
 	}
-	for _, f := range files {
-		if _, err := importKeyFile(doc, f, passphrase); err != nil {
-			r.skip(fmt.Sprintf("%s: %v", f, err))
+	for _, file := range files {
+		if _, err := importKeyFile(doc, file, passphrase); err != nil {
+			report.skip(fmt.Sprintf("%s: %v", file, err))
 		} else {
-			r.add("key " + stem(f))
+			report.add("key " + stem(file))
 		}
 	}
-	return r
+	return report
 }
 
-// readSmallFile reads a regular file of at most max bytes. It never opens
+// readSmallFile reads a regular file of at most limit bytes. It never opens
 // FIFOs, devices or huge files (an IdentityFile pointing at /dev/zero or a
 // FIFO must not hang or exhaust memory).
-func readSmallFile(path string, max int64) ([]byte, error) {
-	fi, err := os.Stat(path)
+func readSmallFile(path string, limit int64) ([]byte, error) {
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !fi.Mode().IsRegular() {
+	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("not a regular file")
 	}
-	if fi.Size() > max {
+	if info.Size() > limit {
 		return nil, fmt.Errorf("file too large")
 	}
-	f, err := os.Open(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	return io.ReadAll(io.LimitReader(f, max))
+	defer file.Close()
+	return io.ReadAll(io.LimitReader(file, limit))
 }
 
-func importKeyFile(doc *vault.Document, f, passphrase string) (*vault.Entry, error) {
-	raw, err := readSmallFile(f, 64*1024)
+func importKeyFile(doc *vault.Document, path, passphrase string) (*vault.Entry, error) {
+	raw, err := readSmallFile(path, 64*1024)
 	if err != nil {
 		return nil, err
 	}
 	if !strings.Contains(string(raw), "PRIVATE KEY") {
 		return nil, fmt.Errorf("not a private key")
 	}
-	name := stem(f)
+	name := stem(path)
 	// If the vault already knows this key's public half under another name, reuse it.
 	if pub, err := vault.PublicFromPrivate(raw, passphrase); err == nil {
-		if e := doc.FindCredentialByPublic(pub); e != nil {
-			name = e.Name
+		if existing := doc.FindCredentialByPublic(pub); existing != nil {
+			name = existing.Name
 		}
 	}
 	return doc.UpsertKey(name, raw, passphrase, false)
@@ -122,56 +123,58 @@ func ParseSSHConfig(path string) ([]Block, error) {
 		return nil, err
 	}
 	var out []Block
-	var cur *Block
-	sc := bufio.NewScanner(strings.NewReader(string(data)))
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
+	var current *Block
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		key, val, ok := strings.Cut(line, " ")
+		key, value, ok := strings.Cut(line, " ")
 		if !ok {
-			key, val, ok = strings.Cut(line, "=")
+			key, value, ok = strings.Cut(line, "=")
 		}
 		if !ok {
 			continue
 		}
-		key, val = strings.ToLower(strings.TrimSpace(key)), strings.Trim(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(val), "=")), `"`)
+		key = strings.ToLower(strings.TrimSpace(key))
+		value = strings.TrimPrefix(strings.TrimSpace(value), "=") // "Key = value"
+		value = strings.Trim(strings.TrimSpace(value), `"`)
 		switch key {
 		case "host":
-			out = append(out, Block{Patterns: strings.Fields(val)})
-			cur = &out[len(out)-1]
+			out = append(out, Block{Patterns: strings.Fields(value)})
+			current = &out[len(out)-1]
 		case "match":
-			cur = nil
+			current = nil
 		case "hostname", "user", "port", "identityfile", "proxyjump":
-			if cur == nil {
+			if current == nil {
 				continue
 			}
 			switch key {
 			case "hostname":
-				cur.HostName = val
+				current.HostName = value
 			case "user":
-				cur.User = val
+				current.User = value
 			case "port":
-				cur.Port = val
+				current.Port = value
 			case "identityfile":
-				if cur.IdentityFile == "" {
-					cur.IdentityFile = val
+				if current.IdentityFile == "" {
+					current.IdentityFile = value
 				}
 			case "proxyjump":
-				cur.ProxyJump, _, _ = strings.Cut(val, ",")
+				current.ProxyJump, _, _ = strings.Cut(value, ",")
 			}
 		}
 	}
-	return out, sc.Err()
+	return out, scanner.Err()
 }
 
 func isWild(s string) bool { return strings.ContainsAny(s, "*?!") }
 
 type splitHost struct {
-	name string
-	pats []string
-	note string
+	name     string
+	patterns []string
+	note     string
 }
 
 // splitBlock turns the names of a Host line into hosts. With a HostName, the
@@ -180,23 +183,23 @@ type splitHost struct {
 // wildcard patterns are not imported: as patterns of one host they would send
 // every matching name to that host.
 func splitBlock(patterns []string, hostName string) []splitHost {
-	var lits, wild []string
-	for _, p := range patterns {
-		if isWild(p) {
-			wild = append(wild, p)
+	var literals, wild []string
+	for _, pattern := range patterns {
+		if isWild(pattern) {
+			wild = append(wild, pattern)
 		} else {
-			lits = append(lits, p)
+			literals = append(literals, pattern)
 		}
 	}
-	if len(lits) == 0 {
+	if len(literals) == 0 {
 		return []splitHost{{note: "pattern-only block " + strings.Join(patterns, " ")}}
 	}
 	if hostName != "" {
-		return []splitHost{{name: lits[0], pats: append(append([]string{}, lits[1:]...), wild...)}}
+		return []splitHost{{name: literals[0], patterns: append(append([]string{}, literals[1:]...), wild...)}}
 	}
 	var out []splitHost
-	for _, n := range lits {
-		out = append(out, splitHost{name: n, pats: []string{}})
+	for _, name := range literals {
+		out = append(out, splitHost{name: name, patterns: []string{}})
 	}
 	if len(wild) > 0 {
 		out[0].note = "patterns " + strings.Join(wild, " ") + " not imported (block has no HostName)"
@@ -206,163 +209,175 @@ func splitBlock(patterns []string, hostName string) []splitHost {
 
 // SSHConfig imports Host blocks (and the keys they reference) from ssh_config files.
 func SSHConfig(doc *vault.Document, paths []string) *Report {
-	r := &Report{}
-	type pending struct {
-		e    *vault.Entry
+	report := &Report{}
+	type pendingJump struct {
+		host *vault.Entry
 		jump string
 	}
-	var jumps []pending
-	importHost := func(path string, bl Block, name string, pats []string) {
-		bad := !vault.ValidHostname(name) || (bl.HostName != "" && !vault.ValidHostname(bl.HostName)) ||
-			(bl.User != "" && !vault.ValidUser(bl.User))
-		for _, p := range pats {
-			bad = bad || !vault.ValidPattern(p)
+	var jumps []pendingJump
+	importHost := func(path string, block Block, name string, patterns []string) {
+		bad := !vault.ValidHostname(name) || (block.HostName != "" && !vault.ValidHostname(block.HostName)) ||
+			(block.User != "" && !vault.ValidUser(block.User))
+		for _, pattern := range patterns {
+			bad = bad || !vault.ValidPattern(pattern)
 		}
 		if bad {
-			r.skip(path + ": host " + sshconfig.Alias(name) + " has unsupported characters")
+			report.skip(path + ": host " + sshconfig.Alias(name) + " has unsupported characters")
 			return
 		}
-		e := doc.FindKind(vault.KindHost, name)
-		if e == nil {
-			e = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: name}
+		host := doc.FindKind(vault.KindHost, name)
+		if host == nil {
+			host = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: name}
 		}
-		e.Hostname, e.User, e.Patterns = bl.HostName, bl.User, pats
-		if e.Hostname == "" {
-			e.Hostname = name
+		host.Hostname, host.User, host.Patterns = block.HostName, block.User, patterns
+		if host.Hostname == "" {
+			host.Hostname = name
 		}
-		if bl.Port != "" {
-			e.Port, _ = strconv.Atoi(bl.Port)
+		if block.Port != "" {
+			host.Port, _ = strconv.Atoi(block.Port)
 		}
-		if bl.IdentityFile != "" {
-			if c := credFor(doc, bl.IdentityFile); c != nil {
-				e.CredentialID = c.ID
+		if block.IdentityFile != "" {
+			if cred := credFor(doc, block.IdentityFile); cred != nil {
+				host.CredentialID = cred.ID
 			} else {
-				r.skip(name + ": identity " + bl.IdentityFile + " not importable")
+				report.skip(name + ": identity " + block.IdentityFile + " not importable")
 			}
 		}
-		doc.Put(e)
-		r.add("host " + name)
-		if bl.ProxyJump != "" {
-			jumps = append(jumps, pending{e, bl.ProxyJump})
+		doc.Put(host)
+		report.add("host " + name)
+		if block.ProxyJump != "" {
+			jumps = append(jumps, pendingJump{host, block.ProxyJump})
 		}
 	}
 	for _, path := range paths {
-		if b, err := readSmallFile(path, 4<<20); err == nil && strings.HasPrefix(string(b), sshconfig.Header[:20]) {
-			r.skip(path + ": generated file")
+		if data, err := readSmallFile(path, 4<<20); err == nil && strings.HasPrefix(string(data), sshconfig.Header[:20]) {
+			report.skip(path + ": generated file")
 			continue
 		}
 		blocks, err := ParseSSHConfig(path)
 		if err != nil {
-			r.skip(path + ": " + err.Error())
+			report.skip(path + ": " + err.Error())
 			continue
 		}
-		for _, bl := range blocks {
-			for _, h := range splitBlock(bl.Patterns, bl.HostName) {
-				if h.note != "" {
-					r.skip(path + ": " + h.note)
+		for _, block := range blocks {
+			for _, split := range splitBlock(block.Patterns, block.HostName) {
+				if split.note != "" {
+					report.skip(path + ": " + split.note)
 				}
-				if h.name != "" {
-					importHost(path, bl, h.name, h.pats)
+				if split.name != "" {
+					importHost(path, block, split.name, split.patterns)
 				}
 			}
 		}
 	}
-	for _, p := range jumps {
-		if j := doc.FindKind(vault.KindHost, p.jump); j != nil {
-			p.e.JumpHost = j.ID
-			doc.Put(p.e)
+	for _, pending := range jumps {
+		if jump := doc.FindKind(vault.KindHost, pending.jump); jump != nil {
+			pending.host.JumpHost = jump.ID
+			doc.Put(pending.host)
 		} else {
-			r.skip(p.e.Name + ": ProxyJump " + p.jump + " is not a known host")
+			report.skip(pending.host.Name + ": ProxyJump " + pending.jump + " is not a known host")
 		}
 	}
-	return r
+	return report
 }
 
 // credFor resolves an IdentityFile path to a vault credential.
 func credFor(doc *vault.Document, identity string) *vault.Entry {
-	p := expand(identity)
-	if strings.HasSuffix(p, ".pub") {
-		if e, err := importKeyFile(doc, strings.TrimSuffix(p, ".pub"), ""); err == nil {
-			return e // the private half sits next to it
+	path := expand(identity)
+	if strings.HasSuffix(path, ".pub") {
+		if cred, err := importKeyFile(doc, strings.TrimSuffix(path, ".pub"), ""); err == nil {
+			return cred // the private half sits next to it
 		}
-		b, err := readSmallFile(p, 16*1024)
+		pub, err := readSmallFile(path, 16*1024)
 		if err != nil {
 			return nil
 		}
-		if c := doc.FindCredentialByPublic(string(b)); c != nil {
-			return c
+		if cred := doc.FindCredentialByPublic(string(pub)); cred != nil {
+			return cred
 		}
-		return doc.UpsertPublic(stem(p), string(b))
+		return doc.UpsertPublic(stem(path), string(pub))
 	}
-	if e, err := importKeyFile(doc, p, ""); err == nil {
-		return e
+	if cred, err := importKeyFile(doc, path, ""); err == nil {
+		return cred
 	}
 	// maybe an existing credential already covers this key via its .pub
-	if b, err := readSmallFile(p+".pub", 16*1024); err == nil {
-		return doc.FindCredentialByPublic(string(b))
+	if pub, err := readSmallFile(path+".pub", 16*1024); err == nil {
+		return doc.FindCredentialByPublic(string(pub))
 	}
 	return nil
 }
 
-// Envs imports the legacy layout: <envDir>/<env>.hosts (one Host pattern per
-// line), optional <env>.opts (User/ProxyJump lines) and <keyDir>/<env>.pub.
-// Each env becomes a public-only credential "<env>" and a pattern host "<env>-env".
-// Add the private half later with `sshvault add-key <env> <file>`.
-func Envs(doc *vault.Document, envDir, keyDir string) *Report {
-	r := &Report{}
-	files, _ := filepath.Glob(filepath.Join(envDir, "*.hosts"))
-	for _, hf := range files {
-		env := stem(hf)
-		var pats []string
-		if f, err := os.Open(hf); err == nil {
-			sc := bufio.NewScanner(f)
-			for sc.Scan() {
-				if l := strings.TrimSpace(sc.Text()); l != "" && !strings.HasPrefix(l, "#") {
-					for _, p := range strings.Fields(l) {
-						if vault.ValidPattern(p) {
-							pats = append(pats, p)
-						}
-					}
-				}
-			}
-			f.Close()
+// readPatternsFile reads the valid Host patterns of an ssh-envs .hosts file:
+// whitespace separated, blank lines and # comments ignored.
+func readPatternsFile(path string) []string {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer file.Close()
+	var patterns []string
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
 		}
+		for _, pattern := range strings.Fields(line) {
+			if vault.ValidPattern(pattern) {
+				patterns = append(patterns, pattern)
+			}
+		}
+	}
+	return patterns
+}
+
+// Envs imports the legacy layout: <envDir>/<env>.hosts (one Host pattern per
+// line), optional <env>.opts (User lines; other options are reported as not
+// imported) and <keyDir>/<env>.pub. Each env becomes a public-only credential
+// "<env>" and a pattern host "<env>-env". Add the private half later with
+// `sshvault add-key <env> <file>`.
+func Envs(doc *vault.Document, envDir, keyDir string) *Report {
+	report := &Report{}
+	hostsFiles, _ := filepath.Glob(filepath.Join(envDir, "*.hosts"))
+	for _, hostsFile := range hostsFiles {
+		env := stem(hostsFile)
+		patterns := readPatternsFile(hostsFile)
 		var cred *vault.Entry
 		if pub, err := os.ReadFile(filepath.Join(keyDir, env+".pub")); err == nil {
 			cred = doc.FindCredentialByPublic(string(pub))
 			if cred == nil {
 				cred = doc.UpsertPublic(env, string(pub))
-				r.add("credential " + env + " (public only)")
+				report.add("credential " + env + " (public only)")
 			}
 		} else {
-			r.skip(env + ": no public key at " + filepath.Join(keyDir, env+".pub"))
+			report.skip(env + ": no public key at " + filepath.Join(keyDir, env+".pub"))
 		}
-		if len(pats) == 0 {
-			r.skip(env + ": no host patterns (credential only)")
+		if len(patterns) == 0 {
+			report.skip(env + ": no host patterns (credential only)")
 			continue
 		}
-		h := doc.FindKind(vault.KindHost, env+"-env")
-		if h == nil {
-			h = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: env + "-env"}
+		host := doc.FindKind(vault.KindHost, env+"-env")
+		if host == nil {
+			host = &vault.Entry{ID: uuid.NewString(), Kind: vault.KindHost, Name: env + "-env"}
 		}
-		h.Patterns, h.Folder = pats, env
+		host.Patterns, host.Folder = patterns, env
 		if cred != nil {
-			h.CredentialID = cred.ID
+			host.CredentialID = cred.ID
 		}
-		if ob, err := os.ReadFile(filepath.Join(envDir, env+".opts")); err == nil {
-			for _, l := range strings.Split(string(ob), "\n") {
-				k, v, _ := strings.Cut(strings.TrimSpace(l), " ")
-				switch strings.ToLower(k) {
+		if opts, err := os.ReadFile(filepath.Join(envDir, env+".opts")); err == nil {
+			for _, line := range strings.Split(string(opts), "\n") {
+				option, value, _ := strings.Cut(strings.TrimSpace(line), " ")
+				switch strings.ToLower(option) {
 				case "user":
-					h.User = strings.TrimSpace(v)
+					host.User = strings.TrimSpace(value)
 				case "":
 				default:
-					r.skip(env + ": option " + k + " not imported")
+					report.skip(env + ": option " + option + " not imported")
 				}
 			}
 		}
-		doc.Put(h)
-		r.add("host " + h.Name)
+		doc.Put(host)
+		report.add("host " + host.Name)
 	}
-	return r
+	return report
 }

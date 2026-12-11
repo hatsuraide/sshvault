@@ -13,12 +13,12 @@ import (
 )
 
 // ExpandHome turns a leading ~/ into the home directory.
-func ExpandHome(p string) string {
-	if p == "~" || strings.HasPrefix(p, "~/") {
-		h, _ := os.UserHomeDir()
-		return filepath.Join(h, strings.TrimPrefix(p, "~"))
+func ExpandHome(path string) string {
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		home, _ := os.UserHomeDir()
+		return filepath.Join(home, strings.TrimPrefix(path, "~"))
 	}
-	return p
+	return path
 }
 
 // MoveVault moves the vault file to dest while everything keeps running: it
@@ -30,8 +30,8 @@ func ExpandHome(p string) string {
 //
 // It returns the store to continue with and warnings for steps that failed
 // after the move itself succeeded.
-func MoveVault(st *vault.Store, cfg *settings.Settings, dest string) (*vault.Store, []string, error) {
-	if v := os.Getenv("SSHVAULT_VAULT"); v != "" {
+func MoveVault(store *vault.Store, cfg *settings.Settings, dest string) (*vault.Store, []string, error) {
+	if os.Getenv("SSHVAULT_VAULT") != "" {
 		return nil, nil, fmt.Errorf("SSHVAULT_VAULT is set and overrides the vault path; unset it first")
 	}
 	dest = strings.TrimSpace(dest)
@@ -43,37 +43,38 @@ func MoveVault(st *vault.Store, cfg *settings.Settings, dest string) (*vault.Sto
 	if err != nil {
 		return nil, nil, err
 	}
-	if fi, err := os.Stat(dest); asDir || err == nil && fi.IsDir() {
+	if info, err := os.Stat(dest); asDir || err == nil && info.IsDir() {
 		dest = filepath.Join(dest, filepath.Base(cfg.VaultPath))
 	}
 	old := cfg.VaultPath
-	if oa, err := filepath.Abs(old); err == nil && oa == dest {
+	if oldAbs, err := filepath.Abs(old); err == nil && oldAbs == dest {
 		return nil, nil, fmt.Errorf("the vault is already at %s", dest)
 	}
 
 	// Start from the newest state of the old file (merging conflicted copies).
-	cur, err := vault.Open(old, st.Passphrase)
+	current, err := vault.Open(old, store.Passphrase)
 	if err != nil {
 		return nil, nil, fmt.Errorf("reading the current vault: %w", err)
 	}
-	cur.Doc.Merge(st.Doc)
+	current.Doc.Merge(store.Doc)
 
-	_, existed := os.Stat(dest)
-	if existed == nil {
-		if _, err := vault.Open(dest, st.Passphrase); err != nil {
+	_, statErr := os.Stat(dest)
+	destExisted := statErr == nil
+	if destExisted {
+		if _, err := vault.Open(dest, store.Passphrase); err != nil {
 			return nil, nil, fmt.Errorf("%s already exists and does not open with this vault's passphrase: %w", dest, err)
 		}
 	}
-	next := &vault.Store{Path: dest, Passphrase: st.Passphrase, Doc: cur.Doc}
+	next := &vault.Store{Path: dest, Passphrase: store.Passphrase, Doc: current.Doc}
 	if err := next.Save(); err != nil { // merges an existing dest file
-		if existed != nil {
+		if !destExisted {
 			os.Remove(dest)
 		}
 		os.Remove(dest + ".lock")
 		return nil, nil, fmt.Errorf("writing %s: %w", dest, err)
 	}
-	if _, err := vault.Open(dest, st.Passphrase); err != nil {
-		if existed != nil {
+	if _, err := vault.Open(dest, store.Passphrase); err != nil {
+		if !destExisted {
 			os.Remove(dest)
 		}
 		return nil, nil, fmt.Errorf("verifying %s: %w", dest, err)
@@ -90,20 +91,20 @@ func MoveVault(st *vault.Store, cfg *settings.Settings, dest string) (*vault.Sto
 	}
 	cfg.VaultPath = dest
 
-	var warn []string
+	var warnings []string
 	if cfg.KeyringUnlock {
-		if err := keyring.Set(dest, st.Passphrase); err != nil {
-			warn = append(warn, "could not cache the passphrase for the new path in the keyring: "+err.Error())
+		if err := keyring.Set(dest, store.Passphrase); err != nil {
+			warnings = append(warnings, "could not cache the passphrase for the new path in the keyring: "+err.Error())
 		} else {
 			_ = keyring.Delete(old)
 		}
 	}
 	if _, err := agent.CtlMove(cfg.Agent.Socket, dest); err != nil && !strings.HasPrefix(err.Error(), "daemon not running") {
-		warn = append(warn, "the daemon did not switch: "+err.Error()+" (restart it: systemctl --user restart sshvault)")
+		warnings = append(warnings, "the daemon did not switch: "+err.Error()+" (restart it: systemctl --user restart sshvault)")
 	}
 	if err := os.Remove(old); err != nil && !os.IsNotExist(err) {
-		warn = append(warn, "could not remove the old file: "+err.Error())
+		warnings = append(warnings, "could not remove the old file: "+err.Error())
 	}
 	os.Remove(old + ".lock")
-	return next, warn, nil
+	return next, warnings, nil
 }

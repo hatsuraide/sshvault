@@ -13,13 +13,14 @@ import (
 )
 
 // writeSSHConfig regenerates the ssh config and public key files.
-func writeSSHConfig(s *vault.Store, cfg settings.Settings) error {
-	if err := app.WriteSSHConfig(s, cfg); err != nil {
+func writeSSHConfig(store *vault.Store, cfg settings.Settings) error {
+	if err := app.WriteSSHConfig(store, cfg); err != nil {
 		return err
 	}
 	fmt.Println("ssh config:", cfg.SSHConfigPath)
-	if h, _ := os.UserHomeDir(); h != "" {
-		if b, _ := os.ReadFile(filepath.Join(h, ".ssh", "config")); !strings.Contains(string(b), "config.d") && !strings.Contains(string(b), cfg.SSHConfigPath) {
+	if home, _ := os.UserHomeDir(); home != "" {
+		userConfig, _ := os.ReadFile(filepath.Join(home, ".ssh", "config"))
+		if !strings.Contains(string(userConfig), "config.d") && !strings.Contains(string(userConfig), cfg.SSHConfigPath) {
 			fmt.Printf("note: add this line to ~/.ssh/config:  Include %s\n", cfg.SSHConfigPath)
 		}
 	}
@@ -27,19 +28,19 @@ func writeSSHConfig(s *vault.Store, cfg settings.Settings) error {
 }
 
 // commit saves the vault and regenerates the ssh config.
-func commit(s *vault.Store, cfg settings.Settings) error {
-	if err := s.Save(); err != nil {
+func commit(store *vault.Store, cfg settings.Settings) error {
+	if err := store.Save(); err != nil {
 		return err
 	}
-	return writeSSHConfig(s, cfg)
+	return writeSSHConfig(store, cfg)
 }
 
-func printReport(r *importer.Report) {
-	for _, a := range r.Added {
-		fmt.Println("  +", a)
+func printReport(report *importer.Report) {
+	for _, added := range report.Added {
+		fmt.Println("  +", added)
 	}
-	for _, a := range r.Skipped {
-		fmt.Println("  skipped:", a)
+	for _, skipped := range report.Skipped {
+		fmt.Println("  skipped:", skipped)
 	}
 }
 
@@ -47,43 +48,39 @@ func runImport(args []string) error {
 	if len(args) == 0 {
 		return usageErr("import")
 	}
-	f := parseFlags(args[1:])
-	s, cfg, err := openVault()
+	opts := parseFlags(args[1:])
+	store, cfg, err := openVault()
 	if err != nil {
 		return err
 	}
 	home, _ := os.UserHomeDir()
-	var rep *importer.Report
+	var report *importer.Report
 	switch args[0] {
 	case "keys":
-		if len(f.pos) == 0 {
+		if len(opts.args) == 0 {
 			return usageErr("import")
 		}
-		pass := f.get("passphrase")
-		if pass == "" {
-			pass = os.Getenv("SSHVAULT_KEY_PASSPHRASE")
-		}
-		rep = importer.Keys(s.Doc, f.pos, pass)
+		report = importer.Keys(store.Doc, opts.args, keyPassphrase(opts))
 	case "ssh-config":
-		paths := f.pos
+		paths := opts.args
 		if len(paths) == 0 {
 			paths = []string{filepath.Join(home, ".ssh", "config")}
 			more, _ := filepath.Glob(filepath.Join(home, ".ssh", "config.d", "*.conf"))
 			paths = append(paths, more...)
 		}
-		rep = importer.SSHConfig(s.Doc, paths)
+		report = importer.SSHConfig(store.Doc, paths)
 	case "envs":
-		ed, kd := f.get("env-dir"), f.get("key-dir")
-		if ed == "" {
-			ed = filepath.Join(home, ".config", "ssh-envs")
+		envDir, keyDir := opts.get("env-dir"), opts.get("key-dir")
+		if envDir == "" {
+			envDir = filepath.Join(home, ".config", "ssh-envs")
 		}
-		if kd == "" {
-			kd = filepath.Join(home, ".ssh", "agentkeys")
+		if keyDir == "" {
+			keyDir = filepath.Join(home, ".ssh", "agentkeys")
 		}
-		rep = importer.Envs(s.Doc, ed, kd)
+		report = importer.Envs(store.Doc, envDir, keyDir)
 	default:
 		return usageErr("import")
 	}
-	printReport(rep)
-	return commit(s, cfg)
+	printReport(report)
+	return commit(store, cfg)
 }
