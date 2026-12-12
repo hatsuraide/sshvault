@@ -71,6 +71,10 @@ type Daemon struct {
 	lastSyncErr  string
 
 	SSHBinary string // ssh used by `sshvault sudo` (tests set a fake); default: see sshCandidates
+	// AskpassBinary is started by ssh to read a login password (askpass.go);
+	// default: this executable.
+	AskpassBinary string
+	askpass       map[string]*askpassGrant
 
 	Version    string // reported in status
 	updateNote string // last auto-update result, reported in status
@@ -621,8 +625,9 @@ type ctlReq struct {
 	Passphrase string `json:"passphrase,omitempty"`
 	Path       string `json:"path,omitempty"`
 
-	Host string   `json:"host,omitempty"` // sudo
-	Args []string `json:"args,omitempty"` // sudo
+	Host  string   `json:"host,omitempty"`  // sudo
+	Args  []string `json:"args,omitempty"`  // sudo
+	Token string   `json:"token,omitempty"` // askpass
 }
 type CtlResp struct {
 	OK     bool   `json:"ok"`
@@ -638,7 +643,8 @@ type CtlResp struct {
 	// Available is a newer release the daemon found but did not install.
 	Available string `json:"available,omitempty"`
 
-	Exit int `json:"exit,omitempty"` // sudo: the remote exit code
+	Exit   int    `json:"exit,omitempty"`   // sudo: the remote exit code
+	Secret string `json:"secret,omitempty"` // askpass: the login password
 }
 
 func (d *Daemon) serveCtl(listener net.Listener) {
@@ -672,6 +678,12 @@ func (d *Daemon) handleCtl(conn net.Conn) {
 			resp.OK, resp.Error = false, err.Error()
 		}
 		resp.Exit = code
+	case "askpass":
+		secret, err := d.takeAskpass(req.Token, peerPID(conn))
+		if err != nil {
+			resp.OK, resp.Error = false, err.Error()
+		}
+		resp.Secret = secret
 	case "unlock":
 		if err := d.Unlock(req.Passphrase); err != nil {
 			resp.OK, resp.Error = false, err.Error()

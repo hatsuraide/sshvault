@@ -7,6 +7,7 @@ import (
 
 	"golang.org/x/term"
 
+	"github.com/hatsuraide/sshvault/internal/agent"
 	"github.com/hatsuraide/sshvault/internal/settings"
 	"github.com/hatsuraide/sshvault/internal/tui"
 )
@@ -31,6 +32,9 @@ func runTUI() error {
 }
 
 func run(args []string) error {
+	if os.Getenv(agent.AskpassEnv) != "" && len(args) <= 1 { // ssh started us as SSH_ASKPASS for sshvault sudo
+		return agent.AskpassHelper()
+	}
 	if len(args) == 0 {
 		if term.IsTerminal(int(os.Stdout.Fd())) {
 			return runTUI()

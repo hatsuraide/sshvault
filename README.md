@@ -50,6 +50,10 @@ an agent use sudo without being handed the password. `sshvault help agents` prin
 instructions to paste into an agent's `AGENTS.md` or `CLAUDE.md`. Turn it off with the
 `sshvault sudo` setting.
 
+Hosts that log in with a password credential (for example Termix hosts with password auth) work
+too: ssh gets the login password from the daemon through a one-time askpass helper, and offers no
+agent keys. Without a sudo password of its own, such a host uses the login password for sudo.
+
 This keeps cooperative agents and scripts away from the password; it is not a security boundary
 against a program that wants it. Anything running as your user can read the keyring and open the
 vault, change your ssh files or the sshvault binary, and with root on a host (which `sshvault sudo`

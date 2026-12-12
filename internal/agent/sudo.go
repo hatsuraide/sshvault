@@ -161,6 +161,7 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 	store := d.store
 	sock := d.agentSocketForSSH()
 	cfgPath := d.cfg.SSHConfigPath
+	ctlPath := CtlPath(d.cfg.Agent.Socket)
 	d.mu.Unlock()
 	if store == nil {
 		return -1, errors.New("the daemon is locked; run: sshvault unlock")
@@ -182,10 +183,25 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 		return -1, err
 	}
 	sudoPassword := host.SudoPassword
+	loginPassword := ""
+	if cred := store.Doc.Get(host.CredentialID); cred != nil && !cred.Deleted && cred.CredType == vault.CredPassword {
+		loginPassword = cred.Password
+	}
+	if sudoPassword == "" {
+		sudoPassword = loginPassword // sudo asks for the user's own password
+	}
 
-	args := []string{"-F", cfgPath, "-T",
-		"-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "HostName=" + host.Hostname}
+	// a host with a key logs in with it (IdentitiesOnly in the config); a
+	// host with a password logs in with that alone, through askpass, so ssh
+	// does not offer every agent key first ("Too many authentication failures")
+	auth := []string{"-o", "BatchMode=yes"}
+	if loginPassword != "" {
+		auth = []string{"-o", "BatchMode=no", "-o", "PubkeyAuthentication=no",
+			"-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"}
+	}
+	args := append([]string{"-F", cfgPath, "-T"}, auth...)
+	args = append(args, "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "HostName="+host.Hostname)
 	if host.Port > 0 && host.Port < 65536 {
 		args = append(args, "-o", fmt.Sprintf("Port=%d", host.Port))
 	}
@@ -201,6 +217,19 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 
 	cmd := exec.CommandContext(ctx, sshBin, args...)
 	cmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+sock)
+	token := ""
+	if loginPassword != "" {
+		askpassBin := d.AskpassBinary
+		if askpassBin == "" {
+			if askpassBin, err = os.Executable(); err != nil {
+				return -1, fmt.Errorf("finding the askpass helper: %v", err)
+			}
+		}
+		token = d.addAskpass(loginPassword)
+		defer d.dropAskpass(token)
+		cmd.Env = append(cmd.Env, "SSH_ASKPASS="+askpassBin, "SSH_ASKPASS_REQUIRE=force",
+			AskpassEnv+"="+token, askpassCtlEnv+"="+ctlPath)
+	}
 	stdout := newReadyWriter(files[0], ready)
 	cmd.Stdout, cmd.Stderr = stdout, files[1]
 	sshStdin, err := cmd.StdinPipe()
@@ -209,6 +238,9 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 	}
 	if err := cmd.Start(); err != nil {
 		return -1, fmt.Errorf("starting ssh: %v", err)
+	}
+	if token != "" {
+		d.setAskpassPID(token, cmd.Process.Pid)
 	}
 	done := make(chan struct{})
 	go func() {

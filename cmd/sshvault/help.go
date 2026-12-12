@@ -28,7 +28,8 @@ var commands = []cmdHelp{
 			"stdin is passed through, there is no terminal, and the exit code is the command's (255: ssh failed). " +
 			"<host> is the host name (as in sshvault list hosts and the ssh config) or its address. " +
 			"For pipes or redirects on the host use sh -c. ssh uses only the generated config and needs the host key " +
-			"in known_hosts already (connect once with plain ssh). Turned off with the sudoCommand setting.",
+			"in known_hosts already (connect once with plain ssh). A host with a password credential logs in with " +
+			"that password, which is also used for sudo if the host has no sudo password. Turned off with the sudoCommand setting.",
 		example: []string{
 			"sshvault sudo web -- systemctl restart nginx",
 			"sshvault sudo web -- sh -c 'journalctl -u nginx -n 50 --no-pager | grep error'",
