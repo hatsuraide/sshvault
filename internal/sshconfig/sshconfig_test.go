@@ -19,7 +19,7 @@ func TestRenderAndWrite(t *testing.T) {
 	doc.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan-env", Patterns: []string{"*.lan", "10.3.0.*"}, CredentialID: "c1"})
 	dir := t.TempDir()
 	out := filepath.Join(dir, "cfg", "sshvault.conf")
-	if err := Write(doc, out, filepath.Join(dir, "pub")); err != nil {
+	if err := Write(doc, out, filepath.Join(dir, "pub"), Options{}); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := os.ReadFile(out)
@@ -38,7 +38,7 @@ func TestRenderAndWrite(t *testing.T) {
 	}
 	// stale pub files are removed
 	os.WriteFile(filepath.Join(dir, "pub", "stale.pub"), []byte("x"), 0o644)
-	Write(doc, out, filepath.Join(dir, "pub"))
+	Write(doc, out, filepath.Join(dir, "pub"), Options{})
 	if _, err := os.Stat(filepath.Join(dir, "pub", "stale.pub")); !os.IsNotExist(err) {
 		t.Error("stale pub not removed")
 	}
@@ -56,7 +56,7 @@ func TestRenderRejectsInjection(t *testing.T) {
 	doc.Put(&vault.Entry{ID: "h5", Kind: vault.KindHost, Name: "pct", Hostname: "%h.example.com"})
 	dir := t.TempDir()
 	out := filepath.Join(dir, "sshvault.conf")
-	if err := Write(doc, out, filepath.Join(dir, "pub")); err != nil {
+	if err := Write(doc, out, filepath.Join(dir, "pub"), Options{}); err != nil {
 		t.Fatal(err)
 	}
 	b, _ := os.ReadFile(out)
@@ -86,7 +86,7 @@ func TestAliasCollisionsAndJumpLoops(t *testing.T) {
 	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "a b", Hostname: "1.1.1.1", JumpHost: "b"})
 	doc.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "a-b", Hostname: "2.2.2.2", JumpHost: "a"})
 	doc.Put(&vault.Entry{ID: "s", Kind: vault.KindHost, Name: "self", Hostname: "3.3.3.3", JumpHost: "s"})
-	out := Render(doc, func(*vault.Entry) string { return "x" })
+	out := Render(doc, func(*vault.Entry) string { return "x" }, Options{})
 	if strings.Contains(out, "ProxyJump") {
 		t.Errorf("loop must not render ProxyJump:\n%s", out)
 	}
@@ -104,7 +104,7 @@ func TestHostNameIsAPattern(t *testing.T) {
 	doc.Put(&vault.Entry{ID: "p", Kind: vault.KindHost, Name: "pat", Hostname: "x.lan", Patterns: []string{"10.0.0.7"}})
 	doc.Put(&vault.Entry{ID: "q", Kind: vault.KindHost, Name: "q", Hostname: "10.0.0.7"})
 	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "alias-clash", Hostname: "pat"})
-	out := Render(doc, func(*vault.Entry) string { return "x" })
+	out := Render(doc, func(*vault.Entry) string { return "x" }, Options{})
 	for _, want := range []string{
 		"Host DESKTOP desktop.lan desk\n",
 		"Host same\n",
@@ -128,7 +128,7 @@ func TestPatternsDoNotCaptureOtherHosts(t *testing.T) {
 	doc.Put(&vault.Entry{ID: "a", Kind: vault.KindHost, Name: "web", Hostname: "1.1.1.1"})
 	doc.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "WEB", Hostname: "1.1.1.2"})
 	doc.Put(&vault.Entry{ID: "e", Kind: vault.KindHost, Name: "lan", Patterns: []string{"*.lan"}})
-	out := Render(doc, func(*vault.Entry) string { return "x" })
+	out := Render(doc, func(*vault.Entry) string { return "x" }, Options{})
 	for _, want := range []string{
 		"Host aaa-gw 10.0.0.1 gw.lan !x\n",
 		`# pattern "prod-*" left out: it also matches host prod-db`,
@@ -157,5 +157,33 @@ func TestGlobMatch(t *testing.T) {
 		if globMatch(tc.pattern, tc.name) != tc.ok {
 			t.Errorf("globMatch(%q, %q) != %v", tc.pattern, tc.name, tc.ok)
 		}
+	}
+}
+
+// ssh must never fall back to offering every agent key: hosts without a key
+// get IdentitiesOnly too, password hosts go straight to the password, and
+// hosts outside the vault are covered by a closing Host * block.
+func TestNoHostIsOfferedEveryAgentKey(t *testing.T) {
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "pw", Kind: vault.KindCredential, Name: "nas-pw", CredType: vault.CredPassword, Password: "secret", Username: "user"})
+	doc.Put(&vault.Entry{ID: "nas", Kind: vault.KindHost, Name: "NAS", Hostname: "10.0.0.2", CredentialID: "pw"})
+	doc.Put(&vault.Entry{ID: "bare", Kind: vault.KindHost, Name: "bare", Hostname: "10.0.0.3"})
+	out := Render(doc, func(*vault.Entry) string { return "x" }, Options{})
+	for _, want := range []string{
+		"Host NAS 10.0.0.2\n    HostName 10.0.0.2\n    User user\n    # password login: sshvault ssh NAS enters it\n    IdentitiesOnly yes\n    PreferredAuthentications keyboard-interactive,password\n",
+		"Host bare 10.0.0.3\n    HostName 10.0.0.3\n    IdentitiesOnly yes\n",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "secret") {
+		t.Fatal("password in the config")
+	}
+	if !strings.HasSuffix(out, "\nHost *\n    IdentitiesOnly yes\n") {
+		t.Errorf("no closing Host * block:\n%s", out)
+	}
+	if out := Render(doc, func(*vault.Entry) string { return "x" }, Options{AgentKeysForAllHosts: true}); strings.Contains(out, "Host *\n") {
+		t.Errorf("Host * despite agentKeysForAllHosts:\n%s", out)
 	}
 }

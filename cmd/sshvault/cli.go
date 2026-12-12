@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -122,6 +123,8 @@ func dispatch(cmd string, args []string) error {
 		return runShow(args)
 	case "move-vault":
 		return runMoveVault(args)
+	case "ssh":
+		return runSSH(args)
 	case "sudo":
 		return runSudo(args)
 	case "sudo-password":
@@ -150,8 +153,8 @@ func runSSHConfig(args []string) error {
 	}
 	if opts.set["print"] {
 		fmt.Print(sshconfig.Render(store.Doc, func(cred *vault.Entry) string {
-			return filepath.Join(settings.PubDir(), sshconfig.Alias(cred.Name)+".pub")
-		}))
+			return filepath.Join(settings.PubDir(), sshconfig.PubFile(cred))
+		}, app.SSHConfigOptions(cfg)))
 		return nil
 	}
 	return writeSSHConfig(store, cfg)
@@ -347,6 +350,34 @@ func runSudo(args []string) error {
 	code, err := agent.Sudo(cfg.Agent.Socket, args[0], args[1:], os.Stdin, os.Stdout, os.Stderr)
 	if err != nil {
 		return err
+	}
+	os.Exit(code)
+	return nil
+}
+
+// runSSH logs in with the stored password through the daemon, or runs plain
+// ssh when the host has none (keys, hosts outside the vault, another user).
+func runSSH(args []string) error {
+	if len(args) > 1 && args[1] == "--" {
+		args = append(args[:1:1], args[2:]...)
+	}
+	if len(args) < 1 || strings.HasPrefix(args[0], "-") {
+		return usageErr("ssh")
+	}
+	cfg, err := settings.Load()
+	if err != nil {
+		return err
+	}
+	code, plain, err := agent.SSH(cfg.Agent.Socket, args[0], args[1:], os.Stdin, os.Stdout, os.Stderr)
+	if err != nil {
+		return err
+	}
+	if plain {
+		sshPath, err := exec.LookPath("ssh")
+		if err != nil {
+			return err
+		}
+		return syscall.Exec(sshPath, append([]string{"ssh", args[0]}, args[1:]...), os.Environ())
 	}
 	os.Exit(code)
 	return nil

@@ -625,9 +625,11 @@ type ctlReq struct {
 	Passphrase string `json:"passphrase,omitempty"`
 	Path       string `json:"path,omitempty"`
 
-	Host  string   `json:"host,omitempty"`  // sudo
-	Args  []string `json:"args,omitempty"`  // sudo
-	Token string   `json:"token,omitempty"` // askpass
+	Host   string   `json:"host,omitempty"`   // sudo
+	Args   []string `json:"args,omitempty"`   // sudo
+	Token  string   `json:"token,omitempty"`  // askpass
+	Prompt string   `json:"prompt,omitempty"` // askpass
+	Term   string   `json:"term,omitempty"`   // ssh: the caller's TERM
 }
 type CtlResp struct {
 	OK     bool   `json:"ok"`
@@ -645,6 +647,8 @@ type CtlResp struct {
 
 	Exit   int    `json:"exit,omitempty"`   // sudo: the remote exit code
 	Secret string `json:"secret,omitempty"` // askpass: the login password
+	Ask    bool   `json:"ask,omitempty"`    // askpass: ask the user instead
+	Plain  bool   `json:"plain,omitempty"`  // ssh: no password to enter, run plain ssh
 }
 
 func (d *Daemon) serveCtl(listener net.Listener) {
@@ -679,11 +683,18 @@ func (d *Daemon) handleCtl(conn net.Conn) {
 		}
 		resp.Exit = code
 	case "askpass":
-		secret, err := d.takeAskpass(req.Token, peerPID(conn))
+		secret, ask, err := d.takeAskpass(req.Token, peerPID(conn), req.Prompt)
 		if err != nil {
 			resp.OK, resp.Error = false, err.Error()
 		}
-		resp.Secret = secret
+		resp.Secret, resp.Ask = secret, ask
+	case "ssh":
+		conn.SetDeadline(time.Time{}) // runs as long as the session does
+		code, plain, err := d.ssh(conn, req, files, rest)
+		if err != nil {
+			resp.OK, resp.Error = false, err.Error()
+		}
+		resp.Exit, resp.Plain = code, plain
 	case "unlock":
 		if err := d.Unlock(req.Passphrase); err != nil {
 			resp.OK, resp.Error = false, err.Error()

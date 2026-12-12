@@ -200,14 +200,8 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 			"-o", "PreferredAuthentications=password,keyboard-interactive", "-o", "NumberOfPasswordPrompts=1"}
 	}
 	args := append([]string{"-F", cfgPath, "-T"}, auth...)
-	args = append(args, "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "HostName="+host.Hostname)
-	if host.Port > 0 && host.Port < 65536 {
-		args = append(args, "-o", fmt.Sprintf("Port=%d", host.Port))
-	}
-	if user := sshconfig.EffectiveUser(store.Doc, host); user != "" {
-		args = append(args, "-o", "User="+user)
-	}
+	args = append(args, "-o", "ClearAllForwardings=yes", "-o", "StrictHostKeyChecking=yes")
+	args = append(args, pinnedArgs(store.Doc, host)...)
 	ready := "sshvault-ready-" + randHex(16)
 	args = append(args, alias, sudoRemoteCommand(ready, req.Args))
 
@@ -225,7 +219,7 @@ func (d *Daemon) sudo(conn net.Conn, req ctlReq, files []*os.File, stdin io.Read
 				return -1, fmt.Errorf("finding the askpass helper: %v", err)
 			}
 		}
-		token = d.addAskpass(loginPassword)
+		token = d.addAskpass(loginPassword, false)
 		defer d.dropAskpass(token)
 		cmd.Env = append(cmd.Env, "SSH_ASKPASS="+askpassBin, "SSH_ASKPASS_REQUIRE=force",
 			AskpassEnv+"="+token, askpassCtlEnv+"="+ctlPath)

@@ -25,7 +25,7 @@ func runDaemon() error {
 	log.SetFlags(0) // journald adds timestamps
 	daemon := agent.New(cfg)
 	daemon.OnReload = func(store *vault.Store) {
-		if err := sshconfig.Write(store.Doc, cfg.SSHConfigPath, settings.PubDir()); err != nil {
+		if err := sshconfig.Write(store.Doc, cfg.SSHConfigPath, settings.PubDir(), app.SSHConfigOptions(cfg)); err != nil {
 			log.Printf("ssh config: %v", err)
 		}
 	}

@@ -271,6 +271,7 @@ func settingsForm(cfg settings.Settings) *form {
 		choiceField("keyring", "Unlock via keyring", "Unlocks the daemon at login", []string{"yes", "no"}, yesNo(cfg.KeyringUnlock)),
 		choiceField("autoUpdate", "Auto-update", "The daemon installs new releases (no: it only tells you here)", []string{"yes", "no"}, yesNo(cfg.AutoUpdate)),
 		choiceField("sudoCommand", "sshvault sudo", "Runs commands as root with the stored sudo password, without showing it", []string{"yes", "no"}, yesNo(cfg.SudoCommand)),
+		choiceField("agentKeysForAllHosts", "Keys for other hosts", "ssh offers every agent key to hosts not in the vault (no: servers often disconnect after a few)", []string{"yes", "no"}, yesNo(cfg.AgentKeysForAllHosts)),
 		textField("sshConfig", "ssh config output", "", tildify(cfg.SSHConfigPath)))
 }
 
@@ -615,6 +616,7 @@ func (m model) submitSettings() (tea.Model, tea.Cmd) {
 	cfg.KeyringUnlock, cfg.SSHConfigPath = input.get("keyring") == "yes", expand(input.get("sshConfig"))
 	cfg.AutoUpdate = input.get("autoUpdate") == "yes"
 	cfg.SudoCommand = input.get("sudoCommand") == "yes"
+	cfg.AgentKeysForAllHosts = input.get("agentKeysForAllHosts") == "yes"
 	if cfg.Agent.Socket == "" || cfg.SSHConfigPath == "" {
 		return m.fail(fmt.Errorf("agent socket and ssh config path cannot be empty"))
 	}
@@ -1217,6 +1219,11 @@ func (m model) viewSettings() string {
 		row("sshvault sudo", cOK.Render("on"), "sshvault sudo <host> -- <command>", 2)
 	} else {
 		row("sshvault sudo", cDim.Render("off"), "", 3)
+	}
+	if cfg.AgentKeysForAllHosts {
+		row("Other hosts", cDim.Render("all keys"), "ssh offers every agent key to hosts not in the vault", 8)
+	} else {
+		row("Other hosts", cOK.Render("no keys"), "hosts not in the vault get no agent keys", 7)
 	}
 	switch _, err := os.Stat(cfg.SSHConfigPath); {
 	case err != nil:

@@ -5,6 +5,7 @@ writes your ssh config and can sync with [Termix](https://github.com/Termix-SSH/
 
 - Plain `ssh`, `git` and AI agents just work through `SSH_AUTH_SOCK`.
 - Each host gets exactly its key (`IdentitiesOnly`), so no more "too many authentication failures".
+  Hosts with a password and hosts outside the vault get no agent keys either: ssh asks for the password.
 - Put the vault in a synced folder to share it between devices. Edits from both sides are merged.
 - Unlocks at login from your keyring. Keys can always be exported again.
 
@@ -36,6 +37,18 @@ ssh web
 ```
 
 `sshvault help` lists every command.
+
+## Hosts with a password
+
+```sh
+sshvault ssh nas                 # logs in, the stored password is entered for you
+sshvault ssh user@10.0.0.5 df -h # by address works too
+```
+
+For hosts whose credential is a password (for example Termix hosts with password auth), the daemon
+starts ssh on your terminal and enters the password itself; it is never shown. An unknown host key or
+a second factor is asked on the terminal as usual. For other hosts `sshvault ssh` is plain `ssh`.
+Plain `ssh nas` goes straight to the password prompt.
 
 ## sudo for scripts and AI agents
 
@@ -80,5 +93,8 @@ For unattended sync, use an account without 2FA or a full-scope API key. A read-
 - The daemon checks for new releases and shows them on the Status tab of the TUI (`U` installs)
   and in `sshvault status`. Update by hand with `sshvault update`, or turn on Auto-update on the
   Settings tab to have it install them by itself.
+- Hosts not in the vault get no agent keys (the generated config ends with `Host *` /
+  `IdentitiesOnly yes`), so add hosts you log in to with a key, or turn on "Keys for other hosts"
+  on the Settings tab (`agentKeysForAllHosts`) to have ssh offer every key again.
 - Settings live in `~/.config/sshvault/settings.json`. Change them in the TUI.
   Move the vault with `m` on the Settings tab or with `sshvault move-vault <path>`.

@@ -33,7 +33,11 @@ func runTUI() error {
 
 func run(args []string) error {
 	if os.Getenv(agent.AskpassEnv) != "" && len(args) <= 1 { // ssh started us as SSH_ASKPASS for sshvault sudo
-		return agent.AskpassHelper()
+		prompt := ""
+		if len(args) == 1 {
+			prompt = args[0]
+		}
+		return agent.AskpassHelper(prompt)
 	}
 	if len(args) == 0 {
 		if term.IsTerminal(int(os.Stdout.Fd())) {
@@ -43,7 +47,7 @@ func run(args []string) error {
 		return nil
 	}
 	opts := args[1:]
-	if args[0] == "sudo" && len(opts) > 1 {
+	if (args[0] == "sudo" || args[0] == "ssh") && len(opts) > 1 {
 		opts = nil // the remote command's own flags are not ours
 	}
 	for _, arg := range opts {

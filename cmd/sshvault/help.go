@@ -21,6 +21,17 @@ type cmdHelp struct {
 var groups = []string{"Run on hosts", "Entries", "Import and export", "Vault and daemon", "Termix", "Setup"}
 
 var commands = []cmdHelp{
+	{name: "ssh", group: "Run on hosts", summary: "Log in to a host, entering its stored password for you",
+		usage: []string{"ssh <host> [command...]"},
+		about: "For a host whose credential is a password (for example a Termix host with password auth), " +
+			"the running daemon starts ssh on your terminal and enters the password itself; it is never shown. " +
+			"Other prompts (an unknown host key, a second factor, a retry) are asked on the terminal. " +
+			"<host> is the host name, its address, or user@address. For hosts with a key, hosts not in the vault " +
+			"and other users this is plain ssh. ssh options are not accepted; use plain ssh for those.",
+		example: []string{
+			"sshvault ssh nas",
+			"sshvault ssh admin@10.0.0.5 uptime",
+		}},
 	{name: "sudo", group: "Run on hosts", summary: "Run a command as root on a host (password entered for you)",
 		usage: []string{"sudo <host> -- <command> [args...]"},
 		about: "Runs the command over ssh with sudo. The running daemon enters the host's stored sudo password " +

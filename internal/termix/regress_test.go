@@ -76,7 +76,7 @@ func TestReviewSelfJumpPulled(t *testing.T) {
 	remote.hosts[5] = Obj{"id": float64(5), "name": "loop", "ip": "10.0.0.1", "port": float64(22), "username": "u",
 		"authType": "none", "updatedAt": stamp(), "jumpHosts": []any{map[string]any{"hostId": float64(5)}}}
 	run(t, doc, remote, Options{Direction: "pull"})
-	conf := sshconfig.Render(doc, func(*vault.Entry) string { return "x" })
+	conf := sshconfig.Render(doc, func(*vault.Entry) string { return "x" }, sshconfig.Options{})
 	if strings.Contains(conf, "ProxyJump loop") {
 		t.Fatalf("BUG: self jump accepted from Termix:\n%s", conf)
 	}

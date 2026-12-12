@@ -32,6 +32,9 @@ type Settings struct {
 	Termix        Termix `json:"termix"`
 	AutoUpdate    bool   `json:"autoUpdate"`  // the daemon installs new releases by itself (else it only reports them)
 	SudoCommand   bool   `json:"sudoCommand"` // `sshvault sudo` may use stored sudo passwords
+	// AgentKeysForAllHosts lets ssh offer every agent key to hosts that are not
+	// in the vault (off: the generated config ends with Host * IdentitiesOnly).
+	AgentKeysForAllHosts bool `json:"agentKeysForAllHosts"`
 }
 
 func ConfigDir() string {

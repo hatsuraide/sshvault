@@ -5,7 +5,7 @@ Single Go binary (no cgo): encrypted vault file + ssh-agent daemon + ssh config 
 ## Layout
 - `cmd/sshvault`: CLI dispatch (`cli.go`, `import.go`, `termix.go`, `daemon.go`), `main.go` (usage; no args on a TTY opens the TUI).
 - `internal/vault`: document model, age encryption, per-entry merge (`Merge`: newest `UpdatedAt` wins, tombstones), `Store` (atomic save, conflicted-copy merge, `Refresh`/`SaveMerged`).
-- `internal/agent`: daemon: agent socket, control socket (`<sock>.ctl`, JSON), vault watcher (polls mtime), keyring retry, periodic `SyncFunc`.
+- `internal/agent`: daemon: agent socket, control socket (`<sock>.ctl`, JSON), vault watcher (polls mtime), keyring retry, periodic `SyncFunc`, `sshvault sudo` / `sshvault ssh` (daemon runs ssh; login passwords go through a one-time askpass helper, `askpass.go`).
 - `internal/sshconfig`: renders `Host` blocks and `.pub` files (`IdentityFile <pub>` + `IdentitiesOnly`).
 - `internal/importer`: key files, ssh_config, legacy `ssh-envs`.
 - `internal/termix`: API client (`client.go`) and sync engine (`sync.go`, works against the `Remote` interface; tests use a fake).

@@ -211,9 +211,22 @@ func Aliases(doc *vault.Document) map[string]string {
 	return out
 }
 
+// Options change how the config is rendered.
+type Options struct {
+	// AgentKeysForAllHosts leaves out the closing "Host *" block, so ssh offers
+	// every agent key to hosts that are not in the vault (OpenSSH's default).
+	AgentKeysForAllHosts bool
+}
+
 // Render returns the config text. pubPath maps a credential to the path of its
 // public key file (callers write those files; see Write).
-func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
+//
+// ssh offers every agent key to a host it has no IdentityFile for, and servers
+// disconnect after a few (MaxAuthTries, usually 6) before a password is ever
+// asked. So each host gets IdentitiesOnly: with its key, or with none at all
+// (password hosts go straight to the password). Hosts outside the vault get it
+// from a closing "Host *" block unless opts.AgentKeysForAllHosts.
+func Render(doc *vault.Document, pubPath func(*vault.Entry) string, opts Options) string {
 	var out strings.Builder
 	out.WriteString(Header)
 	out.WriteString(SudoHint)
@@ -254,14 +267,31 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string) string {
 		if user := EffectiveUser(doc, host); user != "" {
 			fmt.Fprintf(&out, "    User %s\n", user)
 		}
-		if cred := doc.Get(host.CredentialID); cred != nil && !cred.Deleted && cred.CredType == vault.CredKey {
+		cred := doc.Get(host.CredentialID)
+		if cred != nil && cred.Deleted {
+			cred = nil
+		}
+		switch {
+		case cred != nil && cred.CredType == vault.CredKey:
 			if _, ok := vault.CanonicalPublicKey(cred.PublicKey); ok {
-				fmt.Fprintf(&out, "    IdentityFile %s\n    IdentitiesOnly yes\n", quote(pubPath(cred)))
+				fmt.Fprintf(&out, "    IdentityFile %s\n", quote(pubPath(cred)))
 			}
+			out.WriteString("    IdentitiesOnly yes\n")
+		case cred != nil && cred.CredType == vault.CredPassword:
+			if planned.alias != "" {
+				fmt.Fprintf(&out, "    # password login: sshvault ssh %s enters it\n", planned.alias)
+			}
+			out.WriteString("    IdentitiesOnly yes\n    PreferredAuthentications keyboard-interactive,password\n")
+		default:
+			out.WriteString("    IdentitiesOnly yes\n")
 		}
 		if jump := jumpAlias(doc, host, aliasOf); jump != "" {
 			fmt.Fprintf(&out, "    ProxyJump %s\n", jump)
 		}
+	}
+	if !opts.AgentKeysForAllHosts {
+		out.WriteString("\n# hosts not in the vault: no agent keys (setting agentKeysForAllHosts)\n")
+		out.WriteString("Host *\n    IdentitiesOnly yes\n")
 	}
 	return out.String()
 }
@@ -310,7 +340,7 @@ func jumpAlias(doc *vault.Document, host *vault.Entry, aliasOf map[string]string
 
 // Write renders the config to outPath and public key files into pubDir,
 // removing stale ones. Files are only rewritten when content changed.
-func Write(doc *vault.Document, outPath, pubDir string) error {
+func Write(doc *vault.Document, outPath, pubDir string, opts Options) error {
 	if strings.ContainsAny(pubDir, "\"\n\r") {
 		return fmt.Errorf("public key directory %q contains unsafe characters", pubDir)
 	}
@@ -344,7 +374,7 @@ func Write(doc *vault.Document, outPath, pubDir string) error {
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
 		return err
 	}
-	return writeIfChanged(outPath, []byte(Render(doc, pubPath)), 0o600)
+	return writeIfChanged(outPath, []byte(Render(doc, pubPath, opts)), 0o600)
 }
 
 func writeIfChanged(path string, data []byte, mode os.FileMode) error {

@@ -17,7 +17,12 @@ import (
 
 // WriteSSHConfig regenerates the ssh config and public key files.
 func WriteSSHConfig(store *vault.Store, cfg settings.Settings) error {
-	return sshconfig.Write(store.Doc, cfg.SSHConfigPath, settings.PubDir())
+	return sshconfig.Write(store.Doc, cfg.SSHConfigPath, settings.PubDir(), SSHConfigOptions(cfg))
+}
+
+// SSHConfigOptions are the settings that shape the generated ssh config.
+func SSHConfigOptions(cfg settings.Settings) sshconfig.Options {
+	return sshconfig.Options{AgentKeysForAllHosts: cfg.AgentKeysForAllHosts}
 }
 
 // Commit saves the vault and regenerates the ssh config.
