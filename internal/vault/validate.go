@@ -1,6 +1,8 @@
 package vault
 
 import (
+	"net"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -45,4 +47,28 @@ func CanonicalPublicKey(s string) (string, bool) {
 		return "", false
 	}
 	return strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key))), true
+}
+
+// ValidSocks5 accepts a SOCKS5 proxy address "host:port" ("[v6]:port").
+func ValidSocks5(s string) bool {
+	host, port, err := net.SplitHostPort(s)
+	if err != nil || !ValidHostname(host) {
+		return false
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n > 0 && n < 65536 && strconv.Itoa(n) == port
+}
+
+// ValidProxyCommand accepts a one-line command (shell syntax is fine: it is
+// the user's own command, written into the config as is).
+func ValidProxyCommand(s string) bool {
+	if strings.TrimSpace(s) == "" || len(s) > 1024 {
+		return false
+	}
+	for _, r := range s {
+		if r != ' ' && r != '\t' && unicode.IsControl(r) {
+			return false
+		}
+	}
+	return true
 }

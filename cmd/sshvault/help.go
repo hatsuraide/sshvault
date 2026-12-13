@@ -32,6 +32,12 @@ var commands = []cmdHelp{
 			"sshvault ssh nas",
 			"sshvault ssh admin@10.0.0.5 uptime",
 		}},
+	{name: "proxy", group: "Run on hosts", summary: "Connect stdin/stdout to a host through a SOCKS5 proxy",
+		usage: []string{"proxy <proxyhost:port> <host> <port>"},
+		about: "The ProxyCommand the generated ssh config uses for hosts with a SOCKS5 proxy (--socks5, or Termix's " +
+			"SOCKS5 setting). The host name is resolved by the proxy, so .onion addresses work through Tor. " +
+			"Proxies that ask for a login are not supported.",
+		example: []string{"ssh -o 'ProxyCommand sshvault proxy 127.0.0.1:9150 %h %p' user@example.onion"}},
 	{name: "sudo", group: "Run on hosts", summary: "Run a command as root on a host (password entered for you)",
 		usage: []string{"sudo <host> -- <command> [args...]"},
 		about: "Runs the command over ssh with sudo. The running daemon enters the host's stored sudo password " +
@@ -59,10 +65,13 @@ var commands = []cmdHelp{
 			{"--user U", "login user (default: the credential's username)"},
 			{"--cred NAME", "key or password to use"},
 			{"--jump HOST", "connect through another host (ProxyJump)"},
+			{"--socks5 H:P", "SOCKS5 proxy, e.g. Tor 127.0.0.1:9150 (none removes)"},
+			{"--proxy-command C", "ProxyCommand with %h %p (none removes)"},
 			{"--folder F", "group, also the Termix folder"},
 			{"--pattern P", "extra Host pattern like *.lan, repeatable"},
 		},
-		example: []string{"sshvault add-host web 10.0.0.5 --port 2222 --cred deploy"}},
+		example: []string{"sshvault add-host web 10.0.0.5 --port 2222 --cred deploy",
+			"sshvault add-host hidden abcdefgh.onion --socks5 127.0.0.1:9150"}},
 	{name: "add-key", group: "Entries", summary: "Store a private key file",
 		usage: []string{"add-key <name> <keyfile> [options]"},
 		opts: [][2]string{

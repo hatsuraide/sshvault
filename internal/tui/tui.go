@@ -176,9 +176,10 @@ const none = "(none)"
 func pick(names []string) []string { return append([]string{none}, names...) }
 
 func hostForm(m *model, host *vault.Entry) *form {
-	var name, hostname, port, user, cred, folder, patterns, jump string
+	var name, hostname, port, user, cred, folder, patterns, jump, socks5, proxyCommand string
 	if host != nil {
 		name, hostname, user, folder = host.Name, host.Hostname, host.User, host.Folder
+		socks5, proxyCommand = host.Socks5, host.ProxyCommand
 		if host.Port != 0 {
 			port = strconv.Itoa(host.Port)
 		}
@@ -214,6 +215,8 @@ func hostForm(m *model, host *vault.Entry) *form {
 		textField("folder", "Folder / environment", "", folder),
 		textField("patterns", "Extra Host patterns", "e.g. *.lan 10.3.0.*", patterns),
 		choiceField("jump", "Jump host", "Host to connect through (ProxyJump)", pick(hostNames), orNone(jump)),
+		textField("socks5", "SOCKS5 proxy", "host:port, e.g. Tor 127.0.0.1:9150. Synced with Termix.", socks5),
+		textField("proxycmd", "ProxyCommand", "Command ssh runs to reach the host (%h %p). Not synced; wins over SOCKS5.", proxyCommand),
 		secretField("sudo", "Sudo password", "Synced to the Termix host, never offered to ssh."+sudoKeep(host)))
 }
 
@@ -505,6 +508,14 @@ func (m model) submitHost() (tea.Model, tea.Cmd) {
 			return m.fail(fmt.Errorf("invalid pattern %q", pattern))
 		}
 	}
+	socks5, proxyCommand := input.get("socks5"), input.get("proxycmd")
+	if socks5 != "" && !vault.ValidSocks5(socks5) {
+		return m.fail(fmt.Errorf("SOCKS5 proxy must be host:port, e.g. 127.0.0.1:9150"))
+	}
+	if proxyCommand != "" && !vault.ValidProxyCommand(proxyCommand) {
+		return m.fail(fmt.Errorf("ProxyCommand must be one line"))
+	}
+	host.Socks5, host.ProxyCommand = socks5, proxyCommand
 	host.Name, host.Hostname, host.Port, host.User, host.Folder = name, hostname, port, user, input.get("folder")
 	host.Patterns = patterns
 	if sudoPassword := input.getRaw("sudo"); sudoPassword != "" {
@@ -1134,6 +1145,8 @@ func (m model) card(entry *vault.Entry) string {
 		if jump := m.store.Doc.Get(entry.JumpHost); jump != nil && !jump.Deleted {
 			add("jump via", jump.Name)
 		}
+		add("socks5 proxy", entry.Socks5)
+		add("proxy command", trunc(entry.ProxyCommand, valueWidth))
 		add("patterns", strings.Join(entry.Patterns, " "))
 		if entry.SudoPassword != "" {
 			if m.reveal {

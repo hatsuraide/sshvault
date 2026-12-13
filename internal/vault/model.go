@@ -66,6 +66,13 @@ type Entry struct {
 	CredentialID string   `json:"credentialId,omitempty"`
 	JumpHost     string   `json:"jumpHost,omitempty"` // entry ID of another host
 	Patterns     []string `json:"patterns,omitempty"` // extra ssh Host patterns
+	// Socks5 is a SOCKS5 proxy ("host:port", e.g. Tor's 127.0.0.1:9150) that
+	// ssh connects through. It is synced with Termix.
+	Socks5 string `json:"socks5,omitempty"`
+	// ProxyCommand is a command ssh runs to reach the host. It is a command
+	// line run on this machine, so it only ever comes from the user (CLI,
+	// TUI); Termix sync and imports never set it.
+	ProxyCommand string `json:"proxyCommand,omitempty"`
 }
 
 // Document is the decrypted content of a vault file.

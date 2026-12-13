@@ -216,6 +216,9 @@ type Options struct {
 	// AgentKeysForAllHosts leaves out the closing "Host *" block, so ssh offers
 	// every agent key to hosts that are not in the vault (OpenSSH's default).
 	AgentKeysForAllHosts bool
+	// ProxyBinary is the sshvault binary that ssh runs for a host's SOCKS5
+	// proxy (ProxyCommand <bin> proxy <socks> %h %p). Default: sshvault.
+	ProxyBinary string
 }
 
 // Render returns the config text. pubPath maps a credential to the path of its
@@ -285,15 +288,57 @@ func Render(doc *vault.Document, pubPath func(*vault.Entry) string, opts Options
 		default:
 			out.WriteString("    IdentitiesOnly yes\n")
 		}
-		if jump := jumpAlias(doc, host, aliasOf); jump != "" {
-			fmt.Fprintf(&out, "    ProxyJump %s\n", jump)
-		}
+		writeProxy(&out, host, jumpAlias(doc, host, aliasOf), opts)
 	}
 	if !opts.AgentKeysForAllHosts {
 		out.WriteString("\n# hosts not in the vault: no agent keys (setting agentKeysForAllHosts)\n")
 		out.WriteString("Host *\n    IdentitiesOnly yes\n")
 	}
 	return out.String()
+}
+
+// writeProxy writes how ssh reaches the host: through a jump host, the
+// host's own ProxyCommand, or its SOCKS5 proxy (in that order; ssh would use
+// only the first anyway).
+func writeProxy(out *strings.Builder, host *vault.Entry, jump string, opts Options) {
+	proxy := host.ProxyCommand != "" || host.Socks5 != ""
+	switch {
+	case jump != "":
+		fmt.Fprintf(out, "    ProxyJump %s\n", jump)
+		if proxy {
+			out.WriteString("    # proxy left out: ssh goes through the jump host (give that host the proxy)\n")
+		}
+	case host.ProxyCommand != "":
+		if vault.ValidProxyCommand(host.ProxyCommand) {
+			fmt.Fprintf(out, "    ProxyCommand %s\n", host.ProxyCommand)
+		} else {
+			out.WriteString("    # ProxyCommand left out: not a single line\n")
+		}
+	case host.Socks5 != "":
+		bin := opts.ProxyBinary
+		if bin == "" {
+			bin = "sshvault"
+		}
+		switch {
+		case !vault.ValidSocks5(host.Socks5):
+			out.WriteString("    # socks5 proxy left out: invalid address\n")
+		case !safePath(bin):
+			out.WriteString("    # socks5 proxy left out: the sshvault binary path has special characters\n")
+		default:
+			fmt.Fprintf(out, "    ProxyCommand %s proxy %s %%h %%p\n", bin, host.Socks5)
+		}
+	}
+}
+
+// safePath reports whether path can go into a ProxyCommand (a shell command
+// with % tokens) without quoting.
+func safePath(path string) bool {
+	for _, r := range path {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._+-", r)) {
+			return false
+		}
+	}
+	return path != "" && !strings.HasPrefix(path, "-")
 }
 
 // EffectiveUser is the login user of host: its own, else its credential's.

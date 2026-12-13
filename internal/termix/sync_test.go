@@ -574,3 +574,59 @@ func TestSameNameOtherAddressIsNotLinked(t *testing.T) {
 		t.Fatalf("other machine changed: %v", remote.hosts[1])
 	}
 }
+
+func TestSocks5ProxySyncsBothWays(t *testing.T) {
+	doc, remote := setup(t)
+	run(t, doc, remote, Options{})
+	web := doc.FindKind(vault.KindHost, "web")
+	before := web.SyncBase
+	if r := run(t, doc, remote, Options{}); len(r.Actions) != 0 || web.SyncBase != before {
+		t.Fatalf("hosts without a proxy must keep their snapshot: %s", verbs(r))
+	}
+
+	// set on Termix (like Tor Browser's port) -> pulled
+	remoteHost := remote.hosts[web.TermixID]
+	remoteHost["useSocks5"], remoteHost["socks5Host"], remoteHost["socks5Port"] = true, "127.0.0.1", float64(9150)
+	remoteHost["updatedAt"] = stamp()
+	run(t, doc, remote, Options{})
+	if web.Socks5 != "127.0.0.1:9150" {
+		t.Fatalf("not pulled: %q", web.Socks5)
+	}
+	if r := run(t, doc, remote, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(r))
+	}
+
+	// a host and port without useSocks5 is no proxy
+	remote.CreateHost(map[string]any{"name": "off", "ip": "off.example.com", "port": 22, "username": "u", "authType": "none",
+		"useSocks5": false, "socks5Host": "127.0.0.1", "socks5Port": 9150})
+	run(t, doc, remote, Options{})
+	if off := doc.FindKind(vault.KindHost, "off"); off == nil || off.Socks5 != "" {
+		t.Fatalf("off: %+v", off)
+	}
+
+	// changed and removed in the vault -> pushed
+	web.Socks5 = "[::1]:1080"
+	doc.Put(web)
+	run(t, doc, remote, Options{})
+	remoteHost = remote.hosts[web.TermixID]
+	if remoteSocks(remoteHost) != "[::1]:1080" {
+		t.Fatalf("not pushed: %v %v %v", remoteHost["useSocks5"], remoteHost["socks5Host"], remoteHost["socks5Port"])
+	}
+	web.Socks5 = ""
+	doc.Put(web)
+	run(t, doc, remote, Options{})
+	if remote.hosts[web.TermixID]["useSocks5"] != false {
+		t.Fatal("removal not pushed")
+	}
+	if r := run(t, doc, remote, Options{}); len(r.Actions) != 0 {
+		t.Fatalf("not settled: %s", verbs(r))
+	}
+
+	// an unsafe proxy address refuses the host
+	remote.CreateHost(map[string]any{"name": "evil", "ip": "e.example.com", "port": 22, "username": "u", "authType": "none",
+		"useSocks5": true, "socks5Host": "127.0.0.1 %h\nProxyCommand id", "socks5Port": 9150})
+	run(t, doc, remote, Options{})
+	if doc.FindKind(vault.KindHost, "evil") != nil {
+		t.Fatal("unsafe proxy imported")
+	}
+}

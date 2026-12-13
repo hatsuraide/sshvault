@@ -3,6 +3,7 @@ package app
 
 import (
 	"fmt"
+	"github.com/hatsuraide/sshvault/internal/install"
 	"net/url"
 	"os"
 	"strings"
@@ -22,7 +23,19 @@ func WriteSSHConfig(store *vault.Store, cfg settings.Settings) error {
 
 // SSHConfigOptions are the settings that shape the generated ssh config.
 func SSHConfigOptions(cfg settings.Settings) sshconfig.Options {
-	return sshconfig.Options{AgentKeysForAllHosts: cfg.AgentKeysForAllHosts}
+	return sshconfig.Options{AgentKeysForAllHosts: cfg.AgentKeysForAllHosts, ProxyBinary: ProxyBinary()}
+}
+
+// ProxyBinary is the sshvault binary ssh runs for SOCKS5 proxies: the
+// installed one if there is one (it stays put across updates), else this one.
+func ProxyBinary() string {
+	if _, err := os.Stat(install.BinPath()); err == nil {
+		return install.BinPath()
+	}
+	if exe, err := os.Executable(); err == nil {
+		return exe
+	}
+	return "sshvault"
 }
 
 // Commit saves the vault and regenerates the ssh config.

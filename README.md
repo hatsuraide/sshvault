@@ -42,13 +42,26 @@ ssh web
 
 ```sh
 sshvault ssh nas                 # logs in, the stored password is entered for you
-sshvault ssh user@10.0.0.5 df -h # by address works too
+sshvault ssh admin@10.0.0.5 df -h # by address works too
 ```
 
 For hosts whose credential is a password (for example Termix hosts with password auth), the daemon
 starts ssh on your terminal and enters the password itself; it is never shown. An unknown host key or
 a second factor is asked on the terminal as usual. For other hosts `sshvault ssh` is plain `ssh`.
 Plain `ssh nas` goes straight to the password prompt.
+
+## Proxies (Tor and others)
+
+```sh
+sshvault add-host hidden abcdefgh.onion --socks5 127.0.0.1:9150     # through Tor
+sshvault add-host office 10.1.0.5 --proxy-command 'cloudflared access ssh --hostname %h'
+```
+
+A host with a SOCKS5 proxy gets `ProxyCommand sshvault proxy <proxy> %h %p` in the ssh config. The
+proxy resolves the name, so `.onion` addresses work. The proxy is synced with Termix's SOCKS5 setting
+(proxy logins and chains are not). A ProxyCommand of your own wins over the SOCKS5 proxy and stays in
+the vault: Termix has no such field, and synced or imported data never sets it, since it runs on your
+machine. A jump host wins over both; give the jump host the proxy instead.
 
 ## sudo for scripts and AI agents
 

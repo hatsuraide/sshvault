@@ -125,6 +125,8 @@ func dispatch(cmd string, args []string) error {
 		return runMoveVault(args)
 	case "ssh":
 		return runSSH(args)
+	case "proxy": // the right number of arguments is handled in run
+		return usageErr("proxy")
 	case "sudo":
 		return runSudo(args)
 	case "sudo-password":
@@ -567,6 +569,22 @@ func runAddHost(args []string) error {
 			return fmt.Errorf("no credential %q", credRef)
 		}
 		host.CredentialID = cred.ID
+	}
+	switch proxy := opts.get("socks5"); {
+	case proxy == "none":
+		host.Socks5 = ""
+	case proxy != "" && !vault.ValidSocks5(proxy):
+		return fmt.Errorf("invalid SOCKS5 proxy %q (host:port, e.g. 127.0.0.1:9150)", proxy)
+	case proxy != "":
+		host.Socks5 = proxy
+	}
+	switch command := opts.get("proxy-command"); {
+	case command == "none":
+		host.ProxyCommand = ""
+	case command != "" && !vault.ValidProxyCommand(command):
+		return fmt.Errorf("the proxy command must be one line")
+	case command != "":
+		host.ProxyCommand = command
 	}
 	store.Doc.Put(host)
 	fmt.Println(verb, "host", host.Name)

@@ -187,3 +187,31 @@ func TestNoHostIsOfferedEveryAgentKey(t *testing.T) {
 		t.Errorf("Host * despite agentKeysForAllHosts:\n%s", out)
 	}
 }
+
+func TestProxies(t *testing.T) {
+	doc := vault.NewDocument()
+	doc.Put(&vault.Entry{ID: "t", Kind: vault.KindHost, Name: "tor", Hostname: "abc.onion", Socks5: "127.0.0.1:9150"})
+	doc.Put(&vault.Entry{ID: "c", Kind: vault.KindHost, Name: "cmd", Hostname: "c.example.com", Socks5: "127.0.0.1:9150",
+		ProxyCommand: "nc -X connect -x proxy:3128 %h %p"})
+	doc.Put(&vault.Entry{ID: "j", Kind: vault.KindHost, Name: "via", Hostname: "v.example.com", Socks5: "127.0.0.1:9150", JumpHost: "t"})
+	doc.Put(&vault.Entry{ID: "b", Kind: vault.KindHost, Name: "bad", Hostname: "b.example.com", Socks5: "1.2.3.4:9150 %h\nLocalCommand id"})
+	doc.Put(&vault.Entry{ID: "n", Kind: vault.KindHost, Name: "nl", Hostname: "n.example.com", ProxyCommand: "true\nLocalCommand id"})
+	s := Render(doc, func(*vault.Entry) string { return "" }, Options{ProxyBinary: "/home/u/.local/bin/sshvault"})
+	for _, want := range []string{
+		"Host tor abc.onion\n    HostName abc.onion\n    IdentitiesOnly yes\n    ProxyCommand /home/u/.local/bin/sshvault proxy 127.0.0.1:9150 %h %p\n",
+		"Host cmd c.example.com\n    HostName c.example.com\n    IdentitiesOnly yes\n    ProxyCommand nc -X connect -x proxy:3128 %h %p\n",
+		"    ProxyJump tor\n    # proxy left out: ssh goes through the jump host",
+		"Host bad b.example.com\n    HostName b.example.com\n    IdentitiesOnly yes\n    # socks5 proxy left out: invalid address\n",
+		"    # ProxyCommand left out: not a single line\n",
+	} {
+		if !strings.Contains(s, want) {
+			t.Errorf("missing %q in:\n%s", want, s)
+		}
+	}
+	if strings.Contains(s, "LocalCommand") {
+		t.Fatalf("injection:\n%s", s)
+	}
+	if s := Render(doc, nil, Options{ProxyBinary: "/tmp/my dir/sshvault"}); !strings.Contains(s, "the sshvault binary path has special characters") {
+		t.Errorf("unsafe binary path used:\n%s", s)
+	}
+}

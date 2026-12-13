@@ -7,6 +7,7 @@ Single Go binary (no cgo): encrypted vault file + ssh-agent daemon + ssh config 
 - `internal/vault`: document model, age encryption, per-entry merge (`Merge`: newest `UpdatedAt` wins, tombstones), `Store` (atomic save, conflicted-copy merge, `Refresh`/`SaveMerged`).
 - `internal/agent`: daemon: agent socket, control socket (`<sock>.ctl`, JSON), vault watcher (polls mtime), keyring retry, periodic `SyncFunc`, `sshvault sudo` / `sshvault ssh` (daemon runs ssh; login passwords go through a one-time askpass helper, `askpass.go`).
 - `internal/sshconfig`: renders `Host` blocks and `.pub` files (`IdentityFile <pub>` + `IdentitiesOnly`).
+- `internal/socks`: SOCKS5 client behind `sshvault proxy`, the ProxyCommand for hosts with a SOCKS5 proxy.
 - `internal/importer`: key files, ssh_config, legacy `ssh-envs`.
 - `internal/termix`: API client (`client.go`) and sync engine (`sync.go`, works against the `Remote` interface; tests use a fake).
 - `internal/app`: actions shared by CLI and TUI. `internal/tui`: Bubble Tea UI (thin layer; model tests drive it with key messages).
@@ -18,6 +19,7 @@ Single Go binary (no cgo): encrypted vault file + ssh-agent daemon + ssh config 
 - Tests and manual runs must be isolated: set `HOME`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_RUNTIME_DIR` to a temp dir, `keyringUnlock:false`, and pass secrets with `SSHVAULT_PASSPHRASE`, `SSHVAULT_TERMIX_PASSWORD` / `SSHVAULT_TERMIX_APIKEY`. Never use the real keyring in tests. `vault.WorkFactor` is lowered in tests.
 - Never print secrets (keys, passwords, tokens) into logs, dry-run output or error messages.
 - No `Co-Authored-By` trailers in commits.
+- Never use the maintainer's real data anywhere in the repo (code, tests, docs, help examples, commit messages, release notes): no real host names, users, IPs, domains, machine names, Termix URLs or anything read from the real vault, Termix or `~/.ssh`. Use generic placeholders (`web`, `nas`, `admin`, `10.0.0.5`, `example.com`).
 
 ## Termix API quirks (verified against v26.12.0)
 - Login: `POST /users/login` sets a `jwt` cookie; writes need an `Origin` header equal to the base URL. 2FA responses carry `requires_totp`/`requires_second_factor` + `temp_token`; finish with `POST /users/totp/verify-login`.

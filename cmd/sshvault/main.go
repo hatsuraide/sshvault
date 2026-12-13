@@ -9,6 +9,7 @@ import (
 
 	"github.com/hatsuraide/sshvault/internal/agent"
 	"github.com/hatsuraide/sshvault/internal/settings"
+	"github.com/hatsuraide/sshvault/internal/socks"
 	"github.com/hatsuraide/sshvault/internal/tui"
 )
 
@@ -38,6 +39,9 @@ func run(args []string) error {
 			prompt = args[0]
 		}
 		return agent.AskpassHelper(prompt)
+	}
+	if len(args) == 4 && args[0] == "proxy" { // ssh's ProxyCommand for a SOCKS5 proxy
+		return socks.Pipe(args[1], args[2], args[3], os.Stdin, os.Stdout)
 	}
 	if len(args) == 0 {
 		if term.IsTerminal(int(os.Stdout.Fd())) {

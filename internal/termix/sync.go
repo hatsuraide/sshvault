@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"sort"
 	"strconv"
 	"strings"
@@ -685,6 +686,9 @@ func safeRemoteHost(remoteHost Obj) (bool, string) {
 	if user := remoteHost.Str("username"); user != "" && !vault.ValidUser(user) {
 		return false, "unsafe user name"
 	}
+	if proxy := remoteSocks(remoteHost); proxy != "" && !vault.ValidSocks5(proxy) {
+		return false, "unsafe SOCKS5 proxy"
+	}
 	return true, ""
 }
 
@@ -937,9 +941,15 @@ func (s *syncer) jumpWant(host *vault.Entry) int {
 	return s.hostRID[host.JumpHost]
 }
 
+// The SOCKS5 proxy only joins a snapshot when set, so hosts without one keep
+// the snapshots stored before proxies were synced.
 func (s *syncer) hostSnapL(host *vault.Entry) string {
-	return snap(host.Name, host.Hostname, strconv.Itoa(port(host.Port)), s.effUser(host), host.Folder, host.Notes,
-		sortedTags(host.Tags), strconv.Itoa(s.credRemoteID(host)), strconv.Itoa(s.jumpWant(host)))
+	parts := []string{host.Name, host.Hostname, strconv.Itoa(port(host.Port)), s.effUser(host), host.Folder, host.Notes,
+		sortedTags(host.Tags), strconv.Itoa(s.credRemoteID(host)), strconv.Itoa(s.jumpWant(host))}
+	if host.Socks5 != "" {
+		parts = append(parts, host.Socks5)
+	}
+	return snap(parts...)
 }
 
 func (s *syncer) hostSnapR(remoteHost Obj) string {
@@ -951,8 +961,37 @@ func (s *syncer) hostSnapR(remoteHost Obj) string {
 	if jump != 0 && s.hostByRemote(jump) == nil {
 		jump = 0 // a jump through a host we do not track is not ours to manage
 	}
-	return snap(remoteHost.Str("name"), remoteHost.Str("ip"), strconv.Itoa(remoteHost.Int("port")), remoteHost.Str("username"),
-		remoteHost.Str("folder"), remoteHost.Str("notes"), sortedTags(remoteHost.Tags()), strconv.Itoa(cred), strconv.Itoa(jump))
+	parts := []string{remoteHost.Str("name"), remoteHost.Str("ip"), strconv.Itoa(remoteHost.Int("port")), remoteHost.Str("username"),
+		remoteHost.Str("folder"), remoteHost.Str("notes"), sortedTags(remoteHost.Tags()), strconv.Itoa(cred), strconv.Itoa(jump)}
+	if proxy := remoteSocks(remoteHost); proxy != "" {
+		parts = append(parts, proxy)
+	}
+	return snap(parts...)
+}
+
+// remoteSocks is a Termix host's SOCKS5 proxy as "host:port", or "" when it
+// does not use one. (Proxy chains and proxy logins are not synced.)
+func remoteSocks(remoteHost Obj) string {
+	on, _ := remoteHost["useSocks5"].(bool)
+	if num(remoteHost["useSocks5"]) == 1 {
+		on = true
+	}
+	proxyHost := remoteHost.Str("socks5Host")
+	if !on || proxyHost == "" {
+		return ""
+	}
+	proxyPort := remoteHost.Int("socks5Port")
+	if proxyPort == 0 {
+		proxyPort = 1080
+	}
+	return net.JoinHostPort(proxyHost, strconv.Itoa(proxyPort))
+}
+
+// setSocks writes a vault host's SOCKS5 proxy onto a Termix host body.
+func setSocks(body map[string]any, proxy string) {
+	proxyHost, proxyPort, _ := net.SplitHostPort(proxy)
+	portNum, _ := strconv.Atoi(proxyPort)
+	body["useSocks5"], body["socks5Host"], body["socks5Port"] = true, proxyHost, portNum
 }
 
 func (s *syncer) hostByRemote(remoteID int) *vault.Entry { return s.revMap(s.hostRID)[remoteID] }
@@ -962,6 +1001,9 @@ func (s *syncer) newHostBody(host *vault.Entry, user string) map[string]any {
 		"folder": host.Folder, "tags": nonNil(host.Tags), "notes": host.Notes, "authType": "none"}
 	if id := s.credRemoteID(host); id > 0 {
 		body["authType"], body["credentialId"] = "credential", id
+	}
+	if host.Socks5 != "" {
+		setSocks(body, host.Socks5)
 	}
 	return body
 }
@@ -994,6 +1036,13 @@ func (s *syncer) fillHost(remoteHost Obj, host *vault.Entry, fill bool) {
 	} else if !fill && remoteHost.JumpHostID() != 0 {
 		remoteHost["jumpHosts"] = []any{}
 	}
+	if host.Socks5 != "" && host.Socks5 != remoteSocks(remoteHost) {
+		setSocks(remoteHost, host.Socks5)
+		remoteHost.MarkOwned("socks5")
+	} else if host.Socks5 == "" && !fill && remoteSocks(remoteHost) != "" {
+		remoteHost["useSocks5"] = false
+		remoteHost.MarkOwned("socks5")
+	}
 }
 
 func (s *syncer) applyHost(host *vault.Entry, remoteHost Obj, credByRemote map[int]*vault.Entry, fill bool) {
@@ -1007,6 +1056,7 @@ func (s *syncer) applyHost(host *vault.Entry, remoteHost Obj, credByRemote map[i
 	set(&host.User, remoteHost.Str("username"))
 	set(&host.Folder, remoteHost.Str("folder"))
 	set(&host.Notes, remoteHost.Str("notes"))
+	set(&host.Socks5, remoteSocks(remoteHost))
 	if remotePort := remoteHost.Int("port"); remotePort != 0 {
 		host.Port = remotePort
 		if remotePort == 22 {
